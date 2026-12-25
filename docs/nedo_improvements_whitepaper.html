@@ -1,0 +1,1645 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeDO 核心改进与数学推导技术白皮书</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    html {
+      scroll-behavior: smooth;
+    }
+    /* Crisp MathML typography without external CDN */
+    math {
+      font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", "Times New Roman", Georgia, serif;
+      font-size: 1.04em;
+      color: var(--foreground);
+    }
+    .eq-block {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.9rem 1.15rem;
+      margin: 0.85rem 0;
+      border-radius: 0.65rem;
+      background: var(--content);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--primary);
+      overflow-x: auto;
+    }
+    .eq-math {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow-x: auto;
+      padding: 0.15rem 0;
+      text-align: center;
+    }
+    .eq-num {
+      flex: 0 0 auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      color: var(--muted-foreground);
+      user-select: none;
+    }
+    .toc-link {
+      transition: all 0.15s ease;
+    }
+    .toc-link.active {
+      background: var(--card);
+      color: var(--primary);
+      border-color: var(--primary);
+      font-weight: 600;
+    }
+    .tab-btn {
+      transition: all 0.15s ease;
+    }
+    .tab-btn.active {
+      background: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    details > summary {
+      list-style: none;
+      cursor: pointer;
+    }
+    details > summary::-webkit-details-marker {
+      display: none;
+    }
+    details[open] .chevron {
+      transform: rotate(90deg);
+    }
+    .chevron {
+      transition: transform 0.18s ease;
+    }
+    .badge-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.18rem 0.6rem;
+      border-radius: 9999px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--content);
+      color: var(--foreground);
+    }
+    .code-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      padding: 0.1rem 0.42rem;
+      border-radius: 0.35rem;
+      background: var(--content);
+      border: 1px solid var(--border);
+      color: var(--code-foreground);
+    }
+    /* Custom subtle scrollbars */
+    ::-webkit-scrollbar {
+      width: 7px;
+      height: 7px;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: var(--border);
+      border-radius: 9999px;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+
+  <!-- Top Hero Header -->
+  <header class="border-b border-[var(--border)] bg-[var(--card)]">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
+      <div class="flex flex-wrap items-center gap-2 mb-3">
+        <span class="badge-pill text-[var(--primary)] border-[var(--primary)]">Technical Whitepaper · Stage 1–25</span>
+        <span class="badge-pill">100% 纯 NeDO 物理内核</span>
+        <span class="badge-pill">零顶点绑定 · 零外部 XPBD</span>
+        <span class="badge-pill">原生 MathML 完整公式推导</span>
+      </div>
+      <h1 class="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--foreground)] leading-snug">
+        Neural Deformable Optimizer (NeDO) 深度改进与数学推导全景总结
+      </h1>
+      <p class="mt-2.5 text-sm sm:text-base text-[var(--muted-foreground)] max-w-4xl leading-relaxed">
+        结合原版论文 <span class="font-medium text-[var(--foreground)]">Neural Deformable Optimizer</span>（Jingyu Zhou*, Chenyang Zhou*, Junjie Cao†, Miles Macklin, Anka He Chen†, 2026）及官方 <span class="code-chip">nedo-github</span> 基线，系统梳理我们在<strong>底层碰撞引擎</strong>、<strong>Contact-Aware 物理核与网络门控</strong>、<strong>多层布料稳定抓取（P0+P1+P2+68°平行对夹）</strong>、<strong>多物理场统一势能扩展</strong>与<strong>双 CUDA Graph GPU 加速</strong>五大维度的理论推导、源码实现与量化验证。
+      </p>
+
+      <!-- KPI Strip -->
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-6">
+        <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5">
+          <div class="text-xs text-[var(--muted-foreground)]">跨 6 大品类零调参回归</div>
+          <div class="mt-1 flex items-baseline gap-2">
+            <span class="text-2xl font-bold text-[var(--success)] tabular-nums">10 / 10</span>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">RelFn = 0.0 N</span>
+          </div>
+          <div class="mt-1 text-xs text-[var(--muted-foreground)]">平均面积压缩 68.6% · 零碎裂</div>
+        </div>
+        <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5">
+          <div class="text-xs text-[var(--muted-foreground)]">多层布料纯摩擦极限拎起</div>
+          <div class="mt-1 flex items-baseline gap-2">
+            <span class="text-2xl font-bold text-[var(--primary)] tabular-nums">12–17 层</span>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">0 粘手 / 0 爆点</span>
+          </div>
+          <div class="mt-1 text-xs text-[var(--muted-foreground)]">12/12@65N · 14/14@95N · 17/20 极限</div>
+        </div>
+        <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5">
+          <div class="text-xs text-[var(--muted-foreground)]">布料灵巧手超实时求解</div>
+          <div class="mt-1 flex items-baseline gap-2">
+            <span class="text-2xl font-bold text-[var(--chart-2)] tabular-nums">55–86.5</span>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">sim-fps @ 30Hz</span>
+          </div>
+          <div class="mt-1 text-xs text-[var(--muted-foreground)]">1.84×–2.88× RT · 7 槽 Top-K 双 Graph</div>
+        </div>
+        <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5">
+          <div class="text-xs text-[var(--muted-foreground)]">统一刚柔多物理场提速</div>
+          <div class="mt-1 flex items-baseline gap-2">
+            <span class="text-2xl font-bold text-[var(--chart-4)] tabular-nums">458–1891</span>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">StepFPS</span>
+          </div>
+          <div class="mt-1 text-xs text-[var(--muted-foreground)]">统一求解 17.8× 提速 · 100:1 质量比 0 翻转</div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Mobile Horizontal Section Nav -->
+  <nav class="lg:hidden sticky top-0 z-30 bg-[var(--card)] border-b border-[var(--border)] px-3 py-2 overflow-x-auto whitespace-nowrap flex gap-2 text-xs">
+    <a href="#sec-overview" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">0. 改进总览</a>
+    <a href="#sec-baseline" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">1. 原版 NeDO 基线</a>
+    <a href="#sec-collision" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">2. 碰撞引擎根治</a>
+    <a href="#sec-contact-nn" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">3. Contact-Aware 核</a>
+    <a href="#sec-multilayer" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">4. 多层抓取 P0–P2</a>
+    <a href="#sec-multiphysics" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">5. 多物理场扩展</a>
+    <a href="#sec-gpu" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">6. GPU 与双 Graph</a>
+    <a href="#sec-bench" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] text-[var(--foreground)]">7. 全量实验基准</a>
+  </nav>
+
+  <!-- Main Grid: Sidebar + Content -->
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8 grid grid-cols-1 lg:grid-cols-[248px_minmax(0,1fr)] gap-6 lg:gap-8">
+
+    <!-- Desktop Sticky Sidebar -->
+    <aside class="hidden lg:block">
+      <div class="sticky top-6 space-y-4">
+        <div class="rounded-xl bg-[var(--sidebar)] border border-[var(--border)] p-3.5">
+          <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)] px-2 mb-2">
+            目录导航
+          </div>
+          <nav id="toc-nav" class="space-y-1 text-xs">
+            <a href="#sec-overview" class="toc-link block px-2.5 py-2 rounded-lg border border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)]">0. 原版 vs 改进全景图</a>
+            <a href="#sec-baseline" class="toc-link block px-2.5 py-2 rounded-lg border border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)]">1. 原版 NeDO 论文数学基线</a>
+            <a href="#sec-collision" class="toc-link block px-2.5 py-2 rounded-lg border border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)]">2. 底层碰撞引擎：27单凸包7槽Top-K</a>
+            <a href="#sec-contact-nn" class="toc-link block px-2.5 py-2 rounded-lg border border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)]">3. Contact-Aware 物理核与网络门控</a>
+            <a href="#sec-multilayer" class="toc-link block px-2.5 py-2 rounded-lg border border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)]">4. 多层布料稳定抓取 (P0/P1/P2)</a>
+            <a href="#sec-multiphysics" class="toc-link block px-2.5 py-2 rounded-lg border border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)]">5. 多物理场统一势能扩展</a>
+            <a href="#sec-gpu" class="toc-link block px-2.5 py-2 rounded-lg border border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)]">6. GPU 零同步与双 CUDA Graph</a>
+            <a href="#sec-bench" class="toc-link block px-2.5 py-2 rounded-lg border border-transparent text-[var(--muted-foreground)] hover:text-[var(--foreground)] hover:bg-[var(--card)]">7. 全量量化实验与基准看板</a>
+          </nav>
+        </div>
+
+        <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5 text-xs space-y-2">
+          <div class="font-semibold text-[var(--foreground)]">源码修改总览</div>
+          <div class="space-y-1.5 text-[var(--muted-foreground)]">
+            <div class="flex justify-between gap-2">
+              <span class="font-mono text-[var(--code-foreground)] truncate">nedo/collision/body.py</span>
+              <span class="font-mono text-[var(--success)] shrink-0">+338</span>
+            </div>
+            <div class="flex justify-between gap-2">
+              <span class="font-mono text-[var(--code-foreground)] truncate">nedo/energy/kernels.py</span>
+              <span class="font-mono text-[var(--success)] shrink-0">+362</span>
+            </div>
+            <div class="flex justify-between gap-2">
+              <span class="font-mono text-[var(--code-foreground)] truncate">nedo/nn/fused.py</span>
+              <span class="font-mono text-[var(--success)] shrink-0">+236</span>
+            </div>
+            <div class="flex justify-between gap-2">
+              <span class="font-mono text-[var(--code-foreground)] truncate">nedo/nn/network.py</span>
+              <span class="font-mono text-[var(--success)] shrink-0">+122</span>
+            </div>
+            <div class="pt-1.5 border-t border-[var(--border)] text-[var(--muted-foreground)]">
+              + <span class="code-chip">contact_aware_nedo.py</span><br/>
+              + <span class="code-chip">unified_nedo.py</span><br/>
+              + <span class="code-chip">nedo_contact_vcycle.py</span><br/>
+              + <span class="code-chip">xhand_kinematics.py</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Column -->
+    <main class="min-w-0 space-y-8">
+
+      <!-- SECTION 0: OVERVIEW -->
+      <section id="sec-overview" class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-5 sm:p-6 space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3.5">
+          <div>
+            <div class="text-xs font-mono text-[var(--primary)]">SECTION 00 · ARCHITECTURE DELTA</div>
+            <h2 class="text-xl font-bold text-[var(--foreground)] mt-0.5">原版 NeDO 论文 vs 我们的改进全景对照</h2>
+          </div>
+          <div class="flex flex-wrap gap-1.5 text-xs" id="delta-filters">
+            <button data-cat="all" class="tab-btn active px-2.5 py-1 rounded-lg border border-[var(--border)]">全部 (6)</button>
+            <button data-cat="collision" class="tab-btn px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--background)]">碰撞引擎</button>
+            <button data-cat="physics" class="tab-btn px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--background)]">物理/网络</button>
+            <button data-cat="grasp" class="tab-btn px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--background)]">多层抓取</button>
+            <button data-cat="system" class="tab-btn px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--background)]">多物理/GPU</button>
+          </div>
+        </div>
+
+        <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+          原版 NeDO 将深度图神经网络（~110K 参数）建模为隐式欧拉增量势能的<strong>迭代优化更新规则</strong>（"Gradients are All You Need"），通过纯自监督训练在单/双层人体穿衣、体弹性体和 Franka 简单平铺叠衣上展现出远超传统 VBD/Newton 的收敛速度。但当将其推向<strong>真实 12-DOF XHand 灵巧手纯摩擦抓取、4–17 层厚布零粘手折叠、大规模 100:1 刚柔耦合与工业级超实时部署</strong>时，原版架构暴露出 6 类无法靠调参绕过的底层数学与引擎瓶颈：
+        </p>
+
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse text-xs sm:text-sm" id="delta-table">
+            <thead>
+              <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                <th class="py-2.5 px-3 font-semibold w-36">维度</th>
+                <th class="py-2.5 px-3 font-semibold">原版 NeDO 论文 / 官方代码瓶颈</th>
+                <th class="py-2.5 px-3 font-semibold">我们的核心改进方案</th>
+                <th class="py-2.5 px-3 font-semibold w-44">量化收益</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-[var(--border)]">
+              <tr data-cat="collision" class="hover:bg-[var(--content)]">
+                <td class="py-3 px-3 font-semibold text-[var(--foreground)]">① 刚体碰撞几何<br/><span class="text-xs font-normal text-[var(--muted-foreground)]">body.py</span></td>
+                <td class="py-3 px-3 text-[var(--muted-foreground)]">非水密减面 STL 或合并重叠连杆进单 <span class="code-chip">wp.Mesh</span>，触发 <span class="code-chip">sign_parity</span> 偶数穿越反向吸力黑洞；1 槽规约引发指缝乒乓夹陷；步内接触平面冻结且无刚柔 CCD。</td>
+                <td class="py-3 px-3 text-[var(--foreground)]">27 个独立水密外扩单凸包 BVH + 5 粗组 AABB 剔除 + 寄存器 <strong>7 槽 Top-K</strong> 同步平面 + 解析桌面 + 迭代内重查 + GPU TOI/射线 CCD。</td>
+                <td class="py-3 px-3 font-mono text-xs text-[var(--success)]">Phase 2 释放吸力<br/>438.9 N → 0.0 N<br/>VisPen 降至 0–2v</td>
+              </tr>
+              <tr data-cat="physics" class="hover:bg-[var(--content)]">
+                <td class="py-3 px-3 font-semibold text-[var(--foreground)]">② 摩擦与网络核<br/><span class="text-xs font-normal text-[var(--muted-foreground)]">kernels.py / network.py</span></td>
+                <td class="py-3 px-3 text-[var(--muted-foreground)]">高摩擦下切向 Hessian 条件数 &gt;10⁶:1 压扁全局 <span class="code-chip">free_rms</span>；动态 <math><msub><mi>λ</mi><mi>n</mi></msub><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo></math> 使切向非凸；张手分离期残余假摩擦导致严重粘手。</td>
+                <td class="py-3 px-3 text-[var(--foreground)]">IPC 滞后法向载荷 + 逐组件解耦摩擦 <span class="code-chip">body_mu</span> + 外壳单边分离阻断律 + 鲁棒 <span class="code-chip">free_rms</span> + 24-ch 零脉冲乘法接触门控 &amp; FP16 Triton 核。</td>
+                <td class="py-3 px-3 font-mono text-xs text-[var(--success)]">稳定域突破 μ=25<br/>10/10 全阶段粘手 0.0N<br/>抖动 18.1→0.007mm</td>
+              </tr>
+              <tr data-cat="grasp" class="hover:bg-[var(--content)]">
+                <td class="py-3 px-3 font-semibold text-[var(--foreground)]">③ 多层抓取控制<br/><span class="text-xs font-normal text-[var(--muted-foreground)]">P0 + P1 + 68° FK</span></td>
+                <td class="py-3 px-3 text-[var(--muted-foreground)]">单向力控止停在厚布压实时冻结，空中松弛滑脱；30° 腕俯仰在多层工作区造成 +1.7 cm 垂直剪刀错位与 -2.7 cm 穿桌；宽布内部抓点拓扑阻挡。</td>
+                <td class="py-3 px-3 text-[var(--foreground)]"><strong>P0</strong> 四通道去重双向导纳 + <strong>P1</strong> 末节绞盘卷曲形封闭（Capstan <math><msup><mi>e</mi><mrow><mi>μ</mi><mi>θ</mi></mrow></msup></math>）+ <strong>68°</strong> 等高平行对夹（|ΔY|≤2.5mm）+ 自由边法向切入拓扑。</td>
+                <td class="py-3 px-3 font-mono text-xs text-[var(--success)]">原横向长裤 4 层齐折<br/>Area -70.9%<br/>满层抓举 12–14 层</td>
+              </tr>
+              <tr data-cat="grasp" class="hover:bg-[var(--content)]">
+                <td class="py-3 px-3 font-semibold text-[var(--foreground)]">④ 层间力学传递<br/><span class="text-xs font-normal text-[var(--muted-foreground)]">P2 夹持腔增强</span></td>
+                <td class="py-3 px-3 text-[var(--muted-foreground)]">层间自碰撞刚度 <math><msub><mi>k</mi><mi>c</mi></msub><mo>=</mo><mn>300</mn><mo>≪</mo><msub><mi>k</mi><mi>b</mi></msub><mo>=</mo><mn>900</mn></math> 且单面截断 <math><msub><mi>r</mi><mtext>cull</mtext></msub><mo>≈</mo><mn>1.35</mn><mtext> cm</mtext></math>，4–17 层中央交界面法向压力与静摩擦严重衰减导致掉底层。</td>
+                <td class="py-3 px-3 text-[var(--foreground)]"><strong>P2</strong> 对向夹持腔 <math><msub><mi mathvariant="script">C</mi><mtext>pinch</mtext></msub></math>（双侧 AABB 交集 3.2 cm）：腔内刚度匹配 <math><msub><mi>k</mi><mi>c</mi></msub><mo>→</mo><msub><mi>k</mi><mi>b</mi></msub></math>、摩擦 <math><msub><mi>μ</mi><mi>c</mi></msub><mo>:</mo><mn>0.6</mn><mo>→</mo><mn>1.2</mn></math> + VT/EE 滞后法向载荷，张手瞬时归零。</td>
+                <td class="py-3 px-3 font-mono text-xs text-[var(--success)]">单把极限拎起 17 层<br/>（18/20 层压测 0 爆点）<br/>全程 CUDA Graph 零分支</td>
+              </tr>
+              <tr data-cat="system" class="hover:bg-[var(--content)]">
+                <td class="py-3 px-3 font-semibold text-[var(--foreground)]">⑤ 多物理场统一<br/><span class="text-xs font-normal text-[var(--muted-foreground)]">unified_nedo / vcycle</span></td>
+                <td class="py-3 px-3 text-[var(--muted-foreground)]">原版仅支持运动学刚体（单向驱动），无动态 6-DOF 刚体/刚体互碰、无密封气囊气压势能，100:1 大质量比体弹性体冲击下易穿模翻转。</td>
+                <td class="py-3 px-3 text-[var(--foreground)]">统一刚体 <math><mi>SE</mi><mo>(</mo><mn>3</mn><mo>)</mo></math> SVD 形状匹配包络梯度 + 密封气囊理想气体体积势能 + 6-DOF 隐式 PD 双向耦合 + 体网格 AVBD 对偶乘子与 Warp 抗翻转。</td>
+                <td class="py-3 px-3 font-mono text-xs text-[var(--success)]">刚体形变误差 0.27mm<br/>100:1 穿透 0.22mm<br/>翻转率 0.00%</td>
+              </tr>
+              <tr data-cat="system" class="hover:bg-[var(--content)]">
+                <td class="py-3 px-3 font-semibold text-[var(--foreground)]">⑥ GPU 系统加速<br/><span class="text-xs font-normal text-[var(--muted-foreground)]">Dual CUDA Graph</span></td>
+                <td class="py-3 px-3 text-[var(--muted-foreground)]">CPU FK 与逐帧同步指标开销高，每步全量高迭代 + 冗余包围球重建 + 11–27 碰撞槽显存带宽高，复杂灵巧手叠衣仅 6.8–16.2 sim-fps。</td>
+                <td class="py-3 px-3 text-[var(--foreground)]">零拷贝 <span class="code-chip">GPUXHandFK</span> + 零同步 GPU 力控 + 双 CUDA Graph（接触/远离自适应）+ 三项微优化（包围球复用、<span class="code-chip">low_mode</span> 跳过 P2、11→7 槽）。</td>
+                <td class="py-3 px-3 font-mono text-xs text-[var(--success)]">布料 55.2–86.5 sim-fps<br/>（1.84×–2.88× RT）<br/>统一刚柔 25.8→458 Hz</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SECTION 1: ORIGINAL NEDO BASELINE -->
+      <section id="sec-baseline" class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-5 sm:p-6 space-y-5">
+        <div class="border-b border-[var(--border)] pb-3.5">
+          <div class="text-xs font-mono text-[var(--primary)]">SECTION 01 · ORIGINAL PAPER FOUNDATION</div>
+          <h2 class="text-xl font-bold text-[var(--foreground)] mt-0.5">原版 NeDO 论文数学基线与源码对齐</h2>
+        </div>
+
+        <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+          不同于传统“一步预测位置”的端到端神经物理模拟器（极易累积严重自穿透与能量漂移），原版 NeDO 论文将轻量化图神经网络设计为<strong>隐式欧拉变分优化问题的一阶/拟牛顿迭代更新器</strong>，并与确定性几何截断器 <strong>DAT（Divide and Truncate）</strong> 逐次迭代交替执行。
+        </p>
+
+        <!-- 1.1 Incremental Potential -->
+        <div class="space-y-2.5">
+          <h3 class="text-base font-semibold text-[var(--foreground)]">1.1 隐式欧拉增量势能（Incremental Potential）</h3>
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            在每个物理时间步 <math><mi>n</mi><mo>→</mo><mi>n</mi><mo>+</mo><mn>1</mn></math>（步长 <math><mi>h</mi><mo>=</mo><mi>Δ</mi><mi>t</mi></math>），NeDO 求解如下标量增量势能 <math><mi>Π</mi><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo></math> 的极小值（代码对应 <span class="code-chip">nedo/energy/physical.py</span> 中的 8 个能量分项）：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <mi>Π</mi><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo>
+                <mo>=</mo>
+                <mfrac><mn>1</mn><mrow><mn>2</mn><msup><mi>h</mi><mn>2</mn></msup></mrow></mfrac>
+                <msup><mrow><mo>(</mo><mi mathvariant="bold">x</mi><mo>−</mo><mover><mi mathvariant="bold">x</mi><mo>~</mo></mover><mo>)</mo></mrow><mo>⊤</mo></msup>
+                <mi mathvariant="bold">M</mi>
+                <mrow><mo>(</mo><mi mathvariant="bold">x</mi><mo>−</mo><mover><mi mathvariant="bold">x</mi><mo>~</mo></mover><mo>)</mo></mrow>
+                <mo>+</mo><munder><mo>∑</mo><mi>i</mi></munder><msub><mi>m</mi><mi>i</mi></msub><mi>g</mi><msub><mi>y</mi><mi>i</mi></msub>
+                <mo>+</mo><msub><mi>E</mi><mtext>elast</mtext></msub><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo>
+                <mo>+</mo><msub><mi>E</mi><mtext>body</mtext></msub><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo>
+                <mo>+</mo><msubsup><mi>W</mi><mtext>body</mtext><mtext>fric</mtext></msubsup><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo>
+                <mo>+</mo><msub><mi>E</mi><mtext>cloth</mtext></msub><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo>
+                <mo>+</mo><msubsup><mi>W</mi><mtext>cloth</mtext><mtext>fric</mtext></msubsup><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo>
+              </math>
+            </div>
+            <span class="eq-num">(1)</span>
+          </div>
+
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            其中带指数速度阻尼的惯性预测点 <math><msub><mover><mi mathvariant="bold">x</mi><mo>~</mo></mover><mi>i</mi></msub><mo>=</mo><msubsup><mi mathvariant="bold">x</mi><mi>i</mi><mi>n</mi></msubsup><mo>+</mo><mi>h</mi><msup><mi>e</mi><mrow><mo>−</mo><msub><mi>γ</mi><mi>d</mi></msub><mi>h</mi></mrow></msup><msubsup><mi mathvariant="bold">v</mi><mi>i</mi><mi>n</mi></msubsup></math>。官方最新提交（<span class="code-chip">nedo/solver/solver.py</span>）还引入了 VBD 自适应初始化作为迭代初值 <math><msup><mi mathvariant="bold">x</mi><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msup></math>：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msubsup><mi mathvariant="bold">x</mi><mi>i</mi><mrow><mo>(</mo><mn>0</mn><mo>)</mo></mrow></msubsup>
+                <mo>=</mo>
+                <msub><mover><mi mathvariant="bold">x</mi><mo>~</mo></mover><mi>i</mi></msub>
+                <mo>−</mo>
+                <mtext>clamp</mtext>
+                <mrow><mo>(</mo><mo>(</mo><msubsup><mi>v</mi><mrow><mi>i</mi><mo>,</mo><mi>y</mi></mrow><mrow><mi>n</mi><mo>−</mo><mn>1</mn></mrow></msubsup><mo>−</mo><msubsup><mi>v</mi><mrow><mi>i</mi><mo>,</mo><mi>y</mi></mrow><mi>n</mi></msubsup><mo>)</mo><mi>h</mi><mo>,</mo><mspace width="0.2em"/><mn>0</mn><mo>,</mo><mspace width="0.2em"/><mi>g</mi><msup><mi>h</mi><mn>2</mn></msup><mo>)</mo></mrow>
+                <msub><mi mathvariant="bold">e</mi><mi>y</mi></msub>
+              </math>
+            </div>
+            <span class="eq-num">(2)</span>
+          </div>
+        </div>
+
+        <!-- 1.2 Elastic, Contact, Friction Potentials -->
+        <div class="space-y-2.5">
+          <h3 class="text-base font-semibold text-[var(--foreground)]">1.2 原版势能分项精确解析式（对齐 <span class="code-chip">kernels.py / contact.py / tet.py</span>）</h3>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 space-y-2">
+              <div class="text-xs font-semibold text-[var(--primary)]">布料膜拉伸势能（带 <math><msup><mi>C</mi><mn>1</mn></msup></math> 退化延拓）</div>
+              <div class="overflow-x-auto py-1">
+                <math display="block">
+                  <msub><mi>Ψ</mi><mtext>stretch</mtext></msub><mo>(</mo><mi mathvariant="bold">F</mi><mo>)</mo>
+                  <mo>=</mo>
+                  <mfrac><mi>μ</mi><mn>2</mn></mfrac>
+                  <mo>(</mo><mo>‖</mo><msub><mi mathvariant="bold">f</mi><mn>0</mn></msub><msup><mo>‖</mo><mn>2</mn></msup><mo>+</mo><mo>‖</mo><msub><mi mathvariant="bold">f</mi><mn>1</mn></msub><msup><mo>‖</mo><mn>2</mn></msup><mo>−</mo><mn>2</mn><mi>J</mi><mo>)</mo>
+                  <mo>+</mo>
+                  <mfrac><mrow><msub><mi>k</mi><mi>a</mi></msub><mo>+</mo><mi>μ</mi></mrow><mn>2</mn></mfrac>
+                  <msup><mrow><mo>(</mo><mi>J</mi><mo>−</mo><mn>1</mn><mo>)</mo></mrow><mn>2</mn></msup>
+                </math>
+              </div>
+              <p class="text-xs text-[var(--muted-foreground)]">其中 <math><mi>J</mi><mo>=</mo><msqrt><mo>max</mo><mo>(</mo><mo>‖</mo><msub><mi mathvariant="bold">f</mi><mn>0</mn></msub><mo>×</mo><msub><mi mathvariant="bold">f</mi><mn>1</mn></msub><msup><mo>‖</mo><mn>2</mn></msup><mo>,</mo><msup><mn>10</mn><mrow><mo>−</mo><mn>20</mn></mrow></msup><mo>)</mo></msqrt></math>；当 <math><mo>det</mo><mo>&lt;</mo><msup><mn>10</mn><mrow><mo>−</mo><mn>20</mn></mrow></msup></math> 时按线性斜率延拓保证梯度 <math><msup><mi>C</mi><mn>1</mn></msup></math> 连续。</p>
+            </div>
+
+            <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 space-y-2">
+              <div class="text-xs font-semibold text-[var(--primary)]">离散弯曲 &amp; 体网格 Stable Neo-Hookean</div>
+              <div class="overflow-x-auto py-1">
+                <math display="block">
+                  <msub><mi>E</mi><mtext>bend</mtext></msub><mo>=</mo><mfrac><mn>1</mn><mn>2</mn></mfrac><msub><mi>w</mi><mi>e</mi></msub><msubsup><mi>θ</mi><mi>e</mi><mn>2</mn></msubsup>
+                </math>
+                <math display="block" style="margin-top: 0.45rem;">
+                  <msub><mi>Ψ</mi><mtext>SNH</mtext></msub><mo>=</mo><mfrac><mi>μ</mi><mn>2</mn></mfrac><mo>(</mo><msub><mi>I</mi><mi>C</mi></msub><mo>−</mo><mn>3</mn><mo>)</mo><mo>+</mo><mfrac><mi>λ</mi><mn>2</mn></mfrac><msup><mrow><mo>(</mo><mi>J</mi><mo>−</mo><mn>1</mn><mo>−</mo><mfrac><mi>μ</mi><mi>λ</mi></mfrac><mo>)</mo></mrow><mn>2</mn></msup><mo>−</mo><mfrac><msup><mi>μ</mi><mn>2</mn></msup><mrow><mn>2</mn><mi>λ</mi></mrow></mfrac>
+                </math>
+              </div>
+              <p class="text-xs text-[var(--muted-foreground)]">弯曲基于共享边二面角 <math><msub><mi>θ</mi><mi>e</mi></msub><mo>=</mo><mtext>atan2</mtext><mo>(</mo><mi mathvariant="bold">t</mi><mo>⋅</mo><mo>(</mo><msub><mi mathvariant="bold">n</mi><mn>1</mn></msub><mo>×</mo><msub><mi mathvariant="bold">n</mi><mn>2</mn></msub><mo>)</mo><mo>,</mo><msub><mi mathvariant="bold">n</mi><mn>1</mn></msub><mo>⋅</mo><msub><mi mathvariant="bold">n</mi><mn>2</mn></msub><mo>)</mo></math>；四面体弹性允许翻转后恢复。</p>
+            </div>
+          </div>
+
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed pt-1">
+            对于刚体-布料接触（间隙 <math><mi>g</mi><mo>=</mo><mo>(</mo><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub><mo>−</mo><msub><mi mathvariant="bold">p</mi><mi>c</mi></msub><mo>)</mo><mo>⋅</mo><msub><mi mathvariant="bold">n</mi><mi>c</mi></msub></math>，穿透 <math><mi>p</mi><mo>=</mo><mo>max</mo><mo>(</mo><mi>r</mi><mo>−</mo><mi>g</mi><mo>,</mo><mn>0</mn><mo>)</mo></math>）与布料自碰撞，原版采用<strong>三次接触势能</strong>与 <strong>IPC <math><msup><mi>C</mi><mn>1</mn></msup></math> 光滑库仑摩擦功</strong>（令切向相对滑移 <math><msub><mi mathvariant="bold">u</mi><mi>t</mi></msub><mo>=</mo><mo>(</mo><mi mathvariant="bold">I</mi><mo>−</mo><mi mathvariant="bold">n</mi><msup><mi mathvariant="bold">n</mi><mo>⊤</mo></msup><mo>)</mo><mo>(</mo><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub><mo>−</mo><msubsup><mi mathvariant="bold">x</mi><mi>i</mi><mi>n</mi></msubsup><mo>−</mo><mi>Δ</mi><msub><mi mathvariant="bold">u</mi><mtext>body</mtext></msub><mo>)</mo></math>，<math><mi>s</mi><mo>=</mo><mo>‖</mo><msub><mi mathvariant="bold">u</mi><mi>t</mi></msub><mo>‖</mo></math>，<math><mi>ϵ</mi><mo>=</mo><msub><mi>ϵ</mi><mi>f</mi></msub><mi>h</mi></math>）：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msub><mi>ϕ</mi><mi>c</mi></msub><mo>(</mo><mi>g</mi><mo>)</mo><mo>=</mo><mfrac><mi>k</mi><mrow><mn>3</mn><mi>r</mi></mrow></mfrac><msup><mi>p</mi><mn>3</mn></msup>
+                <mo>,</mo><mspace width="1.2em"/>
+                <msub><mi>λ</mi><mi>n</mi></msub><mo>(</mo><mi>g</mi><mo>)</mo><mo>=</mo><mo>−</mo><mfrac><mrow><mo>∂</mo><msub><mi>ϕ</mi><mi>c</mi></msub></mrow><mrow><mo>∂</mo><mi>g</mi></mrow></mfrac><mo>=</mo><mfrac><mi>k</mi><mi>r</mi></mfrac><msup><mi>p</mi><mn>2</mn></msup>
+                <mo>,</mo><mspace width="1.2em"/>
+                <msub><mo>∇</mo><mi mathvariant="bold">x</mi></msub><msub><mi>W</mi><mtext>fric</mtext></msub>
+                <mo>=</mo>
+                <mi>μ</mi><msub><mi>λ</mi><mi>n</mi></msub>
+                <mo>⋅</mo>
+                <mrow><mo>{</mo><mtable columnalign="left left">
+                  <mtr><mtd><mfrac><mi>s</mi><mi>ϵ</mi></mfrac><mo>(</mo><mn>2</mn><mo>−</mo><mfrac><mi>s</mi><mi>ϵ</mi></mfrac><mo>)</mo></mtd><mtd><mo>,</mo><mspace width="0.3em"/><mi>s</mi><mo>&lt;</mo><mi>ϵ</mi></mtd></mtr>
+                  <mtr><mtd><mn>1</mn></mtd><mtd><mo>,</mo><mspace width="0.3em"/><mi>s</mi><mo>≥</mo><mi>ϵ</mi></mtd></mtr>
+                </mtable></mrow>
+                <mfrac><msub><mi mathvariant="bold">u</mi><mi>t</mi></msub><mi>s</mi></mfrac>
+              </math>
+            </div>
+            <span class="eq-num">(3)</span>
+          </div>
+        </div>
+
+        <!-- 1.3 GNN Update Rule -->
+        <div class="space-y-2.5">
+          <h3 class="text-base font-semibold text-[var(--foreground)]">1.3 “Gradients Are All You Need” 9 通道 GNN 迭代与自监督训练</h3>
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            原版 NeDO 无需显式输入静息形状、材料参数或全局 Hessian，而仅利用<strong>当前梯度、上一步梯度与上一步位移</strong>构建 9 维节点特征（<span class="code-chip">nedo/nn/network.py</span>）：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msubsup><mi mathvariant="bold">z</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup>
+                <mo>=</mo>
+                <mrow><mo>[</mo>
+                  <mi>ψ</mi><mrow><mo>(</mo><mfrac><msubsup><mi mathvariant="bold">g</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup><msub><mi>σ</mi><mi>g</mi></msub></mfrac><mo>)</mo></mrow><mo>,</mo><mspace width="0.5em"/>
+                  <mi>ψ</mi><mrow><mo>(</mo><mfrac><msubsup><mi mathvariant="bold">g</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>−</mo><mn>1</mn><mo>)</mo></mrow></msubsup><msub><mi>σ</mi><mi>g</mi></msub></mfrac><mo>)</mo></mrow><mo>,</mo><mspace width="0.5em"/>
+                  <mi>ψ</mi><mrow><mo>(</mo><mfrac><mrow><mi>Δ</mi><msubsup><mi mathvariant="bold">x</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>−</mo><mn>1</mn><mo>)</mo></mrow></msubsup></mrow><msup><mi>e</mi><msup><mi>ℓ</mi><mrow><mo>(</mo><mi>k</mi><mo>−</mo><mn>1</mn><mo>)</mo></mrow></msup></msup></mfrac><mo>)</mo></mrow>
+                <mo>]</mo></mrow>
+                <mo>∈</mo><msup><mi mathvariant="double-struck">R</mi><mn>9</mn></msup>
+                <mo>,</mo><mspace width="1.2em"/>
+                <mi>ψ</mi><mo>(</mo><mi>u</mi><mo>)</mo><mo>=</mo><mn>10</mn><mo>tanh</mo><mo>(</mo><mfrac><mi>u</mi><mn>10</mn></mfrac><mo>)</mo>
+              </math>
+            </div>
+            <span class="eq-num">(4)</span>
+          </div>
+
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            经由 <span class="code-chip">MeanGraphBlock</span>（一阶邻域均值聚合 + LayerNorm + GELU-MLP）输出每节点方向与全图共享的自适应对数步长 <math><msup><mi>ℓ</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msup></math>，再交由 DAT 截断穿插保证布料零自穿插：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msubsup><mi mathvariant="bold">d</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup><mo>=</mo><mo>tanh</mo><mo>(</mo><msub><mi>f</mi><mtext>dir</mtext></msub><mo>(</mo><msubsup><mi mathvariant="bold">h</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup><mo>)</mo><mo>)</mo>
+                <mo>,</mo><mspace width="1em"/>
+                <msup><mi>ℓ</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msup><mo>=</mo><mo>max</mo><mrow><mo>(</mo><msup><mi>ℓ</mi><mrow><mo>(</mo><mi>k</mi><mo>−</mo><mn>1</mn><mo>)</mo></mrow></msup><mo>+</mo><mn>2</mn><mo>tanh</mo><mo>(</mo><mfrac><mn>1</mn><mn>2</mn></mfrac><msub><mi>f</mi><mtext>scale</mtext></msub><mo>(</mo><mover><mi mathvariant="bold">h</mi><mo>¯</mo></mover><mo>)</mo><mo>)</mo><mo>−</mo><mn>1</mn><mo>,</mo><mspace width="0.2em"/><mo>−</mo><mn>20</mn><mo>)</mo></mrow>
+                <mo>,</mo><mspace width="1em"/>
+                <msubsup><mi mathvariant="bold">x</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>+</mo><mn>1</mn><mo>)</mo></mrow></msubsup><mo>=</mo><msub><mi mathvariant="script">P</mi><mtext>DAT</mtext></msub><mrow><mo>(</mo><msubsup><mi mathvariant="bold">x</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup><mo>+</mo><msup><mi>e</mi><msup><mi>ℓ</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msup></msup><msubsup><mi mathvariant="bold">d</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup><mo>)</mo></mrow>
+              </math>
+            </div>
+            <span class="eq-num">(5)</span>
+          </div>
+
+          <div class="rounded-xl bg-[var(--content)] border border-[var(--border)] p-3.5 text-xs text-[var(--muted-foreground)] leading-relaxed">
+            <strong class="text-[var(--foreground)]">关键启示（决定我们所有改进的指导原则）：</strong>
+            因为 NeDO 网络只依赖梯度流 <math><mi mathvariant="bold">g</mi><mo>=</mo><mo>∇</mo><mi>Π</mi><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo></math> 并依赖跨迭代隐式维护的拟牛顿动量历史 <math><mo>(</mo><msup><mi mathvariant="bold">g</mi><mrow><mo>(</mo><mi>k</mi><mo>−</mo><mn>1</mn><mo>)</mo></mrow></msup><mo>,</mo><mi>Δ</mi><msup><mi mathvariant="bold">x</mi><mrow><mo>(</mo><mi>k</mi><mo>−</mo><mn>1</mn><mo>)</mo></mrow></msup><mo>)</mo></math>，任何<strong>合法的物理势能扩展</strong>（刚体 SVD、气囊气压、P2 夹持腔）只要给出光滑一致的解析梯度，即可无缝复用预训练权重 <span class="code-chip">2026-12-05.pt</span> 零样本泛化；反之，任何<strong>步外硬改位置或脉冲项外加</strong>都会破坏历史动量引发震颤或碎裂！
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 2: COLLISION ENGINE OVERHAUL -->
+      <section id="sec-collision" class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-5 sm:p-6 space-y-5">
+        <div class="border-b border-[var(--border)] pb-3.5">
+          <div class="text-xs font-mono text-[var(--primary)]">SECTION 02 · COLLISION ENGINE ROOT FIX (STAGE 18 / 23 / 24B / 25)</div>
+          <h2 class="text-xl font-bold text-[var(--foreground)] mt-0.5">底层碰撞引擎根治：27 独立水密单凸包 + 7 槽 Top-K + GPU CCD</h2>
+        </div>
+
+        <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+          在真实 12-DOF XHand 灵巧手多指紧密捏合场景中，我们通过严格对照消融定位出原版 <span class="code-chip">nedo/collision/body.py</span> 在多关节重叠网格上的<strong>两大底层拓扑缺陷</strong>，并完成了无损提速与数学等价的引擎级重构。
+        </p>
+
+        <!-- Two Failure Modes Proof -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 space-y-2">
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full bg-[var(--error)]"></span>
+              <h3 class="text-sm font-semibold text-[var(--foreground)]">缺陷 A：重叠凸包 <span class="code-chip">sign_parity</span> 偶数反转黑洞</h3>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              XHand 每手 13 个连杆水密凸包在关节处实测存在 <strong>28–34 对几何重叠</strong>。若将它们合并为单一 <span class="code-chip">wp.Mesh</span>，当布料顶点 <math><mi mathvariant="bold">x</mi></math> 落入两连杆交集 <math><msub><mi mathvariant="script">H</mi><mi>a</mi></msub><mo>∩</mo><msub><mi mathvariant="script">H</mi><mi>b</mi></msub></math> 时，奇偶射线穿透偶数层表面（<math><mn>2</mn><mi>k</mi></math> 次）：
+            </p>
+            <div class="overflow-x-auto py-1">
+              <math display="block">
+                <msub><mtext>sign</mtext><mtext>parity</mtext></msub><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo><mo>=</mo><msup><mrow><mo>(</mo><mo>−</mo><mn>1</mn><mo>)</mo></mrow><mrow><mn>2</mn><mi>k</mi></mrow></msup><mo>=</mo><mo>+</mo><mn>1</mn>
+                <mo>⇒</mo>
+                <msub><mi mathvariant="bold">n</mi><mtext>err</mtext></msub><mo>=</mo><mo>−</mo><msub><mi mathvariant="bold">n</mi><mtext>true</mtext></msub>
+                <mo>,</mo><mspace width="0.5em"/>
+                <msub><mi>g</mi><mtext>err</mtext></msub><mo>&gt;</mo><mn>0</mn>
+              </math>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              法向反转 180° 产生<strong>指向骨骼内部的强吸力</strong>，同时伪装成正间隙（实测 <math><mo>+</mo><mn>1.26</mn><mtext> mm</mtext></math>）逃逸穿透监测！在原横向长裤 <span class="code-chip">PL_001</span> Phase 2 中将 191 个顶点以 <strong>438.9 N</strong> 死吸进手掌。
+            </p>
+          </div>
+
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 space-y-2">
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full bg-[var(--warning)]"></span>
+              <h3 class="text-sm font-semibold text-[var(--foreground)]">缺陷 B：1 槽规约引发的指缝乒乓夹陷</h3>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              即便拆回 27 个独立单凸包 BVH，若仍将同一手的 10 个指节压缩为单一输出槽位（<math><msup><mi>m</mi><mo>*</mo></msup><mo>=</mo><msub><mtext>argmin</mtext><mi>m</mi></msub><mspace width="0.2em"/><msub><mi>g</mi><mi>m</mi></msub></math>），处于相邻两指缝隙中的顶点在 <math><msub><mi>R</mi><mtext>ref</mtext></msub><mo>=</mo><mn>8</mn></math> 次迭代窗口内只能感知一侧平面：
+            </p>
+            <div class="overflow-x-auto py-1">
+              <math display="block">
+                <msup><mi mathvariant="bold">x</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msup><mover><mo>→</mo><mrow><msub><mi mathvariant="bold">n</mi><mi>a</mi></msub></mrow></mover><mtext>推入 </mtext><msub><mi mathvariant="script">H</mi><mi>b</mi></msub><mtext> 内部</mtext>
+                <mover><mo>→</mo><mrow><mtext>下次刷新 </mtext><msub><mi mathvariant="bold">n</mi><mi>b</mi></msub></mrow></mover><mtext>推入 </mtext><msub><mi mathvariant="script">H</mi><mi>a</mi></msub><mtext> 内部</mtext>
+              </math>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              每次重查都把顶点反向推入邻指更深处，实测 94 个顶点在指缝间越卡越深，释放期产生 <strong>285.2 N</strong> 锁死力。
+            </p>
+          </div>
+        </div>
+
+        <!-- Custom SVG Comparison Diagram -->
+        <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 overflow-x-auto">
+          <div class="text-xs font-semibold text-[var(--foreground)] mb-3">几何原理对照图：合并重叠凸包黑洞 vs 27 独立水密单凸包 7 槽 Top-K 同步排斥</div>
+          <svg viewBox="0 0 860 250" class="w-full min-w-[640px] h-auto" role="img" aria-label="Collision Engine Comparison">
+            <!-- Left Panel: Problem -->
+            <rect x="8" y="8" width="408" height="234" rx="12" fill="var(--content)" stroke="var(--border)" stroke-width="1.2"/>
+            <text x="24" y="32" fill="var(--error)" font-size="13" font-weight="700">旧方案：合并重叠连杆进单 wp.Mesh（sign_parity 黑洞）</text>
+
+            <!-- Overlapping hulls -->
+            <rect x="64" y="68" width="128" height="96" rx="26" fill="var(--chart-1)" fill-opacity="0.16" stroke="var(--chart-1)" stroke-width="2"/>
+            <rect x="156" y="68" width="128" height="96" rx="26" fill="var(--chart-2)" fill-opacity="0.16" stroke="var(--chart-2)" stroke-width="2"/>
+            <text x="86" y="92" fill="var(--muted-foreground)" font-size="12">连杆凸包 A</text>
+            <text x="206" y="92" fill="var(--muted-foreground)" font-size="12">连杆凸包 B</text>
+
+            <!-- Overlap intersection label -->
+            <text x="174" y="182" fill="var(--error)" font-size="12" font-weight="600" text-anchor="middle">交集 A ∩ B（2次穿越）</text>
+
+            <!-- Vertex inside overlap -->
+            <circle cx="174" cy="118" r="5.5" fill="var(--error)"/>
+            <!-- Test ray crossing 2 boundaries -->
+            <line x1="174" y1="118" x2="352" y2="118" stroke="var(--warning)" stroke-width="1.8" stroke-dasharray="5 3"/>
+            <circle cx="192" cy="118" r="3.5" fill="var(--warning)"/>
+            <circle cx="284" cy="118" r="3.5" fill="var(--warning)"/>
+            <text x="300" y="112" fill="var(--warning)" font-size="12">射线穿 2 层</text>
+            <text x="300" y="130" fill="var(--error)" font-size="12" font-weight="600">sign = +1 (误判外部)</text>
+
+            <!-- Wrong inward suction arrow -->
+            <line x1="174" y1="118" x2="132" y2="118" stroke="var(--error)" stroke-width="3"/>
+            <polygon points="124,118 136,112 136,124" fill="var(--error)"/>
+            <text x="24" y="210" fill="var(--muted-foreground)" font-size="12">结果：法向反转吸向骨内（PL_001 粘手力 438.9 N）</text>
+            <text x="24" y="228" fill="var(--muted-foreground)" font-size="12">且伪装 gap = +1.26 mm 逃过穿透审计</text>
+
+            <!-- Right Panel: Solution -->
+            <rect x="444" y="8" width="408" height="234" rx="12" fill="var(--content)" stroke="var(--primary)" stroke-width="1.5"/>
+            <text x="460" y="32" fill="var(--success)" font-size="13" font-weight="700">新引擎：27 独立水密单凸包 + 5 粗组 7 槽 Top-K</text>
+
+            <!-- Coarse group AABB dashed box -->
+            <rect x="470" y="50" width="248" height="126" rx="10" fill="none" stroke="var(--primary)" stroke-width="1.5" stroke-dasharray="6 4"/>
+            <text x="478" y="64" fill="var(--primary)" font-size="12">粗组 AABB 预剔除（&gt;96% 顶点 O(1) 跳过）</text>
+
+            <!-- Two separate convex hulls (never merged) -->
+            <rect x="486" y="76" width="96" height="86" rx="22" fill="var(--success)" fill-opacity="0.14" stroke="var(--success)" stroke-width="2"/>
+            <rect x="606" y="76" width="96" height="86" rx="22" fill="var(--chart-3)" fill-opacity="0.14" stroke="var(--chart-3)" stroke-width="2"/>
+            <text x="506" y="102" fill="var(--foreground)" font-size="12">独立 BVH m₁</text>
+            <text x="622" y="102" fill="var(--foreground)" font-size="12">独立 BVH m₂</text>
+
+            <!-- Crevice vertex receiving simultaneous Top-K planes -->
+            <circle cx="594" cy="126" r="5.5" fill="var(--primary)"/>
+            <!-- Repulsive normals from both sides -->
+            <line x1="594" y1="126" x2="620" y2="112" stroke="var(--success)" stroke-width="2.5"/>
+            <polygon points="626,109 615,109 620,118" fill="var(--success)"/>
+            <line x1="594" y1="126" x2="568" y2="112" stroke="var(--chart-3)" stroke-width="2.5"/>
+            <polygon points="562,109 573,109 568,118" fill="var(--chart-3)"/>
+            <!-- Net upward escape vector -->
+            <line x1="594" y1="126" x2="594" y2="86" stroke="var(--primary)" stroke-width="2.6"/>
+            <polygon points="594,78 588,89 600,89" fill="var(--primary)"/>
+
+            <!-- 7-slot register box -->
+            <rect x="730" y="64" width="108" height="106" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.2"/>
+            <text x="784" y="83" fill="var(--foreground)" font-size="12" font-weight="600" text-anchor="middle">7 槽分配</text>
+            <text x="740" y="102" fill="var(--muted-foreground)" font-size="12">Table: 1 解析</text>
+            <text x="740" y="120" fill="var(--muted-foreground)" font-size="12">R_Thb: Top-1</text>
+            <text x="740" y="138" fill="var(--muted-foreground)" font-size="12">R_Fng: Top-2</text>
+            <text x="740" y="156" fill="var(--muted-foreground)" font-size="12">L_Hand: 1+2</text>
+
+            <text x="460" y="210" fill="var(--foreground)" font-size="12">每手同时输出相邻指节多平面 → 合力稳定挤出指缝</text>
+            <text x="460" y="228" fill="var(--success)" font-size="12" font-weight="600">结果：RelTailFn = 0.0 N（10/10 全品类零粘手）+ 带宽省 36%</text>
+          </svg>
+        </div>
+
+        <!-- 2.2 Mathematical Formulation -->
+        <div class="space-y-2.5">
+          <h3 class="text-base font-semibold text-[var(--foreground)]">2.1 层次化独立凸包 Top-K 查询与解析桌面公式</h3>
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            每个连杆先经 <span class="code-chip">trimesh.convex_hull</span> 保证 26/26 绝对水密凸流形，再沿外法向均匀外扩 <math><mi>δ</mi><mo>=</mo><mn>2.2</mn><mtext> mm</mtext></math> 作为硅胶安全垫（保持视觉 STL 1:1 不变）：
+            <math><msubsup><mi mathvariant="script">H</mi><mi>m</mi><mrow><mo>⊕</mo><mi>δ</mi></mrow></msubsup><mo>=</mo><mtext>Conv</mtext><mo>(</mo><msub><mi mathvariant="script">V</mi><mi>m</mi></msub><mo>)</mo><mo>⊕</mo><mi>B</mi><mo>(</mo><mn>0</mn><mo>,</mo><mi>δ</mi><mo>)</mo></math>。
+            将 27 个独立子 BVH 划分为 5 个物理粗组（<span class="code-chip">[Table, R_Thumb, R_FingersPalm, L_Thumb, L_FingersPalm]</span>），对应 7 个紧凑接触槽 <span class="code-chip">group_slots = [1, 1, 2, 1, 2]</span>。对任意顶点 <math><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub></math> 和组 <math><mi>g</mi></math>：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msub><mi mathvariant="script">P</mi><mrow><mi>i</mi><mo>,</mo><mi>g</mi></mrow></msub>
+                <mo>=</mo>
+                <mrow><mo>{</mo><mtable columnalign="left left">
+                  <mtr>
+                    <mtd><mrow><mo>{</mo><mo>(</mo><mo>(</mo><msub><mi>x</mi><mi>i</mi></msub><mo>,</mo><msub><mi>y</mi><mtext>ground</mtext></msub><mo>,</mo><msub><mi>z</mi><mi>i</mi></msub><mo>)</mo><mo>,</mo><mspace width="0.2em"/><msub><mi mathvariant="bold">e</mi><mi>y</mi></msub><mo>,</mo><mspace width="0.2em"/><mn mathvariant="bold">0</mn><mo>)</mo><mo>}</mo></mrow></mtd>
+                    <mtd><mo>,</mo><mspace width="0.4em"/><mi>g</mi><mo>=</mo><mn>0</mn><mtext>（解析桌面，零 BVH 查询）</mtext></mtd>
+                  </mtr>
+                  <mtr>
+                    <mtd><mo>∅</mo></mtd>
+                    <mtd><mo>,</mo><mspace width="0.4em"/><mtext>dist</mtext><mo>(</mo><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub><mo>,</mo><msub><mtext>AABB</mtext><mi>g</mi></msub><mo>)</mo><mo>&gt;</mo><msub><mi>r</mi><mtext>cull</mtext></msub></mtd>
+                  </mtr>
+                  <mtr>
+                    <mtd><msub><mtext>TopK</mtext><msub><mi>K</mi><mi>g</mi></msub></msub><mrow><mo>(</mo><munder><mo>⋃</mo><mrow><mi>m</mi><mo>∈</mo><msub><mi mathvariant="script">G</mi><mi>g</mi></msub></mrow></munder><mrow><mo>{</mo><mtext>Query</mtext><mo>(</mo><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub><mo>,</mo><msub><mtext>BVH</mtext><mi>m</mi></msub><mo>)</mo><mo>∣</mo><msub><mi>g</mi><mi>m</mi></msub><mo>&lt;</mo><msub><mi>r</mi><mtext>cull</mtext></msub><mo>}</mo></mrow><mo>)</mo></mrow></mtd>
+                    <mtd><mo>,</mo><mspace width="0.4em"/><mtext>按有符号间隙 </mtext><msub><mi>g</mi><mi>m</mi></msub><mtext> 寄存器升序保留</mtext></mtd>
+                  </mtr>
+                </mtable></mrow>
+              </math>
+            </div>
+            <span class="eq-num">(6)</span>
+          </div>
+
+          <h3 class="text-base font-semibold text-[var(--foreground)] pt-2">2.2 CUDA-Graph 安全两阶段 GPU 刚柔 CCD 截断（<span class="code-chip">_body_ccd_truncate_kernel</span>）</h3>
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            原版 NeDO 仅对布料自碰撞做 DAT 截断，缺少刚体-布料连续碰撞检测，高速运动下易一帧穿透指节。我们在 <span class="code-chip">body.py</span> 新增零同步 GPU 刚柔 CCD 截断核，沿候选位移 <math><mi mathvariant="bold">d</mi><mo>=</mo><msub><mi mathvariant="bold">x</mi><mtext>prop</mtext></msub><mo>−</mo><msub><mi mathvariant="bold">x</mi><mn>0</mn></msub></math> 联合执行<strong>活跃接触切平面 TOI</strong> 与<strong>BVH 射线投射 TOI</strong>：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msub><mi>t</mi><mtext>plane</mtext></msub>
+                <mo>=</mo>
+                <munder><mo>min</mo><mrow><mi>c</mi><mo>:</mo><mspace width="0.15em"/><mn>0</mn><mo>&lt;</mo><msub><mi>g</mi><mrow><mn>0</mn><mo>,</mo><mi>c</mi></mrow></msub><mo>&lt;</mo><mn>3</mn><msub><mi>r</mi><mi>b</mi></msub><mo>,</mo><mspace width="0.15em"/><msub><mi>g</mi><mrow><mn>1</mn><mo>,</mo><mi>c</mi></mrow></msub><mo>&lt;</mo><mn>0</mn></mrow></munder>
+                <mtext>clamp</mtext><mrow><mo>(</mo><mi>γ</mi><mfrac><msub><mi>g</mi><mrow><mn>0</mn><mo>,</mo><mi>c</mi></mrow></msub><mrow><msub><mi>g</mi><mrow><mn>0</mn><mo>,</mo><mi>c</mi></mrow></msub><mo>−</mo><msub><mi>g</mi><mrow><mn>1</mn><mo>,</mo><mi>c</mi></mrow></msub></mrow></mfrac><mo>,</mo><mspace width="0.2em"/><mn>0</mn><mo>,</mo><mspace width="0.2em"/><mn>1</mn><mo>)</mo></mrow>
+                <mo>,</mo><mspace width="1em"/>
+                <msub><mi>t</mi><mtext>ray</mtext></msub>
+                <mo>=</mo>
+                <munder><mo>min</mo><mi>m</mi></munder>
+                <mtext>clamp</mtext><mrow><mo>(</mo><mi>γ</mi><mfrac><msubsup><mi>t</mi><mi>m</mi><mtext>hit</mtext></msubsup><mrow><mo>‖</mo><mi mathvariant="bold">d</mi><mo>‖</mo></mrow></mfrac><mo>,</mo><mspace width="0.2em"/><mn>0</mn><mo>,</mo><mspace width="0.2em"/><mn>1</mn><mo>)</mo></mrow>
+                <mo>,</mo><mspace width="1em"/>
+                <msub><mi mathvariant="bold">x</mi><mtext>safe</mtext></msub>
+                <mo>=</mo>
+                <msub><mi mathvariant="bold">x</mi><mn>0</mn></msub><mo>+</mo><mo>min</mo><mo>(</mo><mn>1</mn><mo>,</mo><msub><mi>t</mi><mtext>plane</mtext></msub><mo>,</mo><msub><mi>t</mi><mtext>ray</mtext></msub><mo>)</mo><mi mathvariant="bold">d</mi>
+              </math>
+            </div>
+            <span class="eq-num">(7)</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 3: CONTACT-AWARE KERNELS & NETWORK -->
+      <section id="sec-contact-nn" class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-5 sm:p-6 space-y-5">
+        <div class="border-b border-[var(--border)] pb-3.5">
+          <div class="text-xs font-mono text-[var(--primary)]">SECTION 03 · CONTACT-AWARE KERNELS &amp; NETWORK (STAGE 18–20)</div>
+          <h2 class="text-xl font-bold text-[var(--foreground)] mt-0.5">Contact-Aware 物理核升级：IPC 滞后载荷、单边分离律与 24-ch 零脉冲门控</h2>
+        </div>
+
+        <!-- 3.1 Conditioning Analysis -->
+        <div class="space-y-2.5">
+          <h3 class="text-base font-semibold text-[var(--foreground)]">3.1 高摩擦抓取的 10⁶:1 病态条件数推导</h3>
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            对式 (3) 求二阶偏导，可解析得到刚体接触法向与切向对角 Hessian 贡献（<span class="code-chip">nedo/energy/kernels.py: vertex_gradient_contact_features</span>）：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msub><mi>h</mi><mrow><mtext>diag</mtext><mo>,</mo><mi>i</mi></mrow></msub>
+                <mo>=</mo>
+                <munder><munder><mfrac><msub><mi>m</mi><mi>i</mi></msub><msup><mi>h</mi><mn>2</mn></msup></mfrac><mo>⏟</mo></munder><mrow><msub><mi>h</mi><mtext>inert</mtext></msub><mo>≈</mo><mn>0.63</mn><mtext> N/m</mtext></mrow></munder>
+                <mo>+</mo><msub><mi>h</mi><mtext>elast,0</mtext></msub>
+                <mo>+</mo><munder><mo>∑</mo><mi>c</mi></munder><mfrac><mrow><mn>2</mn><msub><mi>k</mi><mi>b</mi></msub></mrow><msub><mi>r</mi><mi>b</mi></msub></mfrac><msub><mi>p</mi><mrow><mi>i</mi><mo>,</mo><mi>c</mi></mrow></msub>
+                <mo>+</mo><munder><mo>∑</mo><mi>c</mi></munder><msub><mi>μ</mi><mi>c</mi></msub><msub><mover><mi>λ</mi><mo>~</mo></mover><mrow><mi>i</mi><mo>,</mo><mi>c</mi></mrow></msub>
+                <mrow><mo>{</mo><mtable columnalign="left left">
+                  <mtr><mtd><mfrac><mrow><mn>2</mn><mo>−</mo><mi>s</mi><mo>/</mo><mi>ϵ</mi></mrow><mi>ϵ</mi></mfrac></mtd><mtd><mo>,</mo><mspace width="0.3em"/><mi>s</mi><mo>&lt;</mo><mi>ϵ</mi></mtd></mtr>
+                  <mtr><mtd><mfrac><mn>1</mn><mi>s</mi></mfrac></mtd><mtd><mo>,</mo><mspace width="0.3em"/><mi>s</mi><mo>≥</mo><mi>ϵ</mi></mtd></mtr>
+                </mtable></mrow>
+              </math>
+            </div>
+            <span class="eq-num">(8)</span>
+          </div>
+
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            在真实细网格衣物（<span class="code-chip">TCLC_018</span>, 9,844 顶点，单顶点质量 <math><msub><mi>m</mi><mi>i</mi></msub><mo>≈</mo><mn>0.011</mn><mtext> g</mtext></math>）与 <math><mi>μ</mi><mo>=</mo><mn>25</mn><mo>,</mo><mspace width="0.2em"/><mi>ϵ</mi><mo>=</mo><mn>1.67</mn><mo>×</mo><msup><mn>10</mn><mrow><mo>−</mo><mn>5</mn></mrow></msup><mtext> m</mtext></math> 下，接触点切向刚度飙升至 <math><msub><mi>h</mi><mi>t</mi></msub><mo>≈</mo><mn>7.7</mn><mo>×</mo><msup><mn>10</mn><mn>5</mn></msup><mtext> N/m</mtext></math>（局域条件数 <math><mo>&gt;</mo><msup><mn>10</mn><mn>6</mn></msup><mo>:</mo><mn>1</mn></math>），直接引发三大失效：<strong>① 接触非凸发散</strong>、<strong>② 全局 <span class="code-chip">free_rms</span> 被少数硬接触点拉爆导致自由布料梯度清零</strong>、<strong>③ 张手分离期仍拖曳布料粘手</strong>。
+          </p>
+        </div>
+
+        <!-- 3.2 IPC Lagged Load & Unilateral Separation -->
+        <div class="space-y-2.5">
+          <h3 class="text-base font-semibold text-[var(--foreground)]">3.2 IPC 滞后法向载荷 + 逐组件摩擦 + 外壳单边分离阻断律</h3>
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            在 <span class="code-chip">kernels.py</span> 中引入三项物理级修正，100% 向后兼容官方 <span class="code-chip">2026-12-05.pt</span>（回归误差仅 <math><mn>3.50</mn><mo>×</mo><msup><mn>10</mn><mrow><mo>−</mo><mn>6</mn></mrow></msup></math>）：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msubsup><mover><mi>λ</mi><mo>~</mo></mover><mrow><mi>i</mi><mo>,</mo><mi>c</mi></mrow><mtext>eff</mtext></msubsup>
+                <mo>=</mo>
+                <mrow><mo>{</mo><mtable columnalign="left left">
+                  <mtr>
+                    <mtd><mn>0</mn></mtd>
+                    <mtd><mo>,</mo><mspace width="0.4em"/><msub><mi>λ</mi><mi>n</mi></msub><mo>(</mo><msub><mi>g</mi><mrow><mi>i</mi><mo>,</mo><mi>c</mi></mrow></msub><mo>)</mo><mo>≤</mo><mn>0</mn><mspace width="0.4em"/><mo>∨</mo><mspace width="0.4em"/><mrow><mo>(</mo><mi>Δ</mi><msub><mi mathvariant="bold">u</mi><mrow><mtext>body</mtext><mo>,</mo><mi>c</mi></mrow></msub><mo>⋅</mo><msub><mi mathvariant="bold">n</mi><mi>c</mi></msub><mo>&lt;</mo><mo>−</mo><mn>5</mn><mo>×</mo><msup><mn>10</mn><mrow><mo>−</mo><mn>5</mn></mrow></msup><mspace width="0.3em"/><mo>∧</mo><mspace width="0.3em"/><msub><mi>g</mi><mrow><mi>i</mi><mo>,</mo><mi>c</mi></mrow></msub><mo>&gt;</mo><mn>0.35</mn><mspace width="0.1em"/><msub><mi>r</mi><mi>b</mi></msub><mo>)</mo></mrow></mtd>
+                  </mtr>
+                  <mtr>
+                    <mtd><msub><mi>λ</mi><mi>n</mi></msub><mrow><mo>(</mo><mi>g</mi><mo>(</mo><msup><mi mathvariant="bold">x</mi><mrow><mo>(</mo><mi>s</mi><mo>)</mo></mrow></msup><mo>)</mo><mo>)</mo></mrow></mtd>
+                    <mtd><mo>,</mo><mspace width="0.4em"/><mtext>否则（每 </mtext><msub><mi>R</mi><mtext>ref</mtext></msub><mtext> 迭代快照冻结法向载荷，保证切向摩擦子问题严格凸）</mtext></mtd>
+                  </mtr>
+                </mtable></mrow>
+              </math>
+            </div>
+            <span class="eq-num">(9)</span>
+          </div>
+
+          <ul class="text-xs sm:text-sm text-[var(--muted-foreground)] space-y-1.5 pl-4 list-disc">
+            <li><strong class="text-[var(--foreground)]">严格凸化：</strong>冻结 <math><msub><mover><mi>λ</mi><mo>~</mo></mover><mrow><mi>i</mi><mo>,</mo><mi>c</mi></mrow></msub></math> 消除了 <math><msub><mo>∇</mo><mi mathvariant="bold">x</mi></msub><mo>(</mo><msub><mi>λ</mi><mi>n</mi></msub><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo><msub><mi>W</mi><mtext>fric</mtext></msub><mo>)</mo></math> 中的非对称法向-切向耦合交叉项，与增量势接触理论（IPC）一致。</li>
+            <li><strong class="text-[var(--foreground)]">单边互补无粘手：</strong>仅在外接触壳（<math><mi>g</mi><mo>&gt;</mo><mn>0.35</mn><mspace width="0.1em"/><msub><mi>r</mi><mi>b</mi></msub></math>）且刚体法向抽离时切断切向摩擦，既<strong>绝不误断</strong>深压夹心抬升时的上方拇指，又在张手撤离瞬间确保 <math><msub><mi>F</mi><mi>n</mi></msub><mo>=</mo><mn>0</mn><mo>⇒</mo><msub><mi>F</mi><mi>t</mi></msub><mo>=</mo><mn>0</mn></math>。</li>
+            <li><strong class="text-[var(--foreground)]">逐组件摩擦解耦：</strong>引入数组 <span class="code-chip">body_mu[c]</span>，将光滑桌面（<math><msub><mi>μ</mi><mtext>table</mtext></msub><mo>=</mo><mn>0.55</mn><mo>∼</mo><mn>1.2</mn></math>）、闭合硅胶指腹（<math><msub><mi>μ</mi><mtext>pinch</mtext></msub><mo>=</mo><mn>3.5</mn></math>）与张爪撤离态外壳（<math><msub><mi>μ</mi><mtext>open</mtext></msub><mo>=</mo><mn>0.15</mn></math>）彻底解耦。</li>
+          </ul>
+        </div>
+
+        <!-- 3.3 24-ch Network & Robust RMS -->
+        <div class="space-y-2.5">
+          <h3 class="text-base font-semibold text-[var(--foreground)]">3.3 鲁棒 <span class="code-chip">free_rms</span>、24 维接触特征与零脉冲乘法门控（<span class="code-chip">network.py / fused.py</span>）</h3>
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            为了在不破坏原版 500k 预训练权重拟牛顿动量的前提下赋予网络接触感知能力，我们设计了三项可精确零初始化热启动（第 0 步误差 <math><mn>2.62</mn><mo>×</mo><msup><mn>10</mn><mrow><mo>−</mo><mn>9</mn></mrow></msup></math>）的架构升级，并同步手写 FP16 Triton 32 列融合核：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msubsup><mi>σ</mi><mi>g</mi><mtext>robust</mtext></msubsup>
+                <mo>=</mo>
+                <msub><mtext>RMS</mtext><mrow><mi>i</mi><mo>∉</mo><msub><mi mathvariant="script">V</mi><mtext>pin</mtext></msub><mo>∪</mo><mo>{</mo><mi>i</mi><mo>:</mo><mspace width="0.1em"/><msub><mi>ρ</mi><mrow><mtext>stiff</mtext><mo>,</mo><mi>i</mi></mrow></msub><mo>&gt;</mo><mn>0.55</mn><mo>}</mo></mrow></msub>
+                <mrow><mo>(</mo><msubsup><mi mathvariant="bold">g</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup><mo>)</mo></mrow>
+                <mo>,</mo><mspace width="1.1em"/>
+                <msub><mi>ρ</mi><mrow><mtext>stiff</mtext><mo>,</mo><mi>i</mi></mrow></msub>
+                <mo>=</mo>
+                <mfrac><mrow><msub><mo>log</mo><mn>10</mn></msub><mrow><mo>(</mo><mn>1</mn><mo>+</mo><mfrac><mrow><msub><mi>k</mi><mrow><mi>n</mi><mo>,</mo><mi>i</mi></mrow></msub><mo>+</mo><msub><mi>k</mi><mrow><mi>t</mi><mo>,</mo><mi>i</mi></mrow></msub></mrow><msub><mi>h</mi><mrow><mtext>inert</mtext><mo>,</mo><mi>i</mi></mrow></msub></mfrac><mo>)</mo></mrow></mrow><mn>6</mn></mfrac>
+              </math>
+            </div>
+            <span class="eq-num">(10)</span>
+          </div>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msubsup><mi mathvariant="bold">z</mi><mi>i</mi><mtext>(24-ch)</mtext></msubsup>
+                <mo>=</mo>
+                <mrow><mo>[</mo>
+                  <msubsup><mi mathvariant="bold">z</mi><mi>i</mi><mtext>(9-ch)</mtext></msubsup><mo>,</mo><mspace width="0.4em"/>
+                  <msub><mi>c</mi><mrow><mtext>act</mtext><mo>,</mo><mi>i</mi></mrow></msub><mspace width="0.1em"/><mi>ψ</mi><mrow><mo>(</mo><mfrac><msubsup><mi mathvariant="bold">g</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup><mrow><msub><mi>h</mi><mrow><mtext>diag</mtext><mo>,</mo><mi>i</mi></mrow></msub><msub><mi>r</mi><mtext>ref</mtext></msub></mrow></mfrac><mo>)</mo></mrow><mo>,</mo><mspace width="0.4em"/>
+                  <msub><mi mathvariant="bold">f</mi><mrow><mtext>contact</mtext><mo>,</mo><mi>i</mi></mrow></msub><mo>∈</mo><msup><mi mathvariant="double-struck">R</mi><mn>12</mn></msup>
+                <mo>]</mo></mrow>
+                <mo>,</mo><mspace width="1em"/>
+                <mi>Δ</mi><msubsup><mi mathvariant="bold">x</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup>
+                <mo>=</mo>
+                <mo>exp</mo><mrow><mo>(</mo><msup><mi>ℓ</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msup><mo>+</mo><msub><mi>c</mi><mrow><mtext>act</mtext><mo>,</mo><mi>i</mi></mrow></msub><mo>⋅</mo><mn>2</mn><mo>tanh</mo><mo>(</mo><mfrac><mrow><msub><mi>f</mi><mtext>gate</mtext></msub><mo>(</mo><msub><mi mathvariant="bold">h</mi><mi>i</mi></msub><mo>)</mo></mrow><mn>2</mn></mfrac><mo>)</mo><mo>)</mo></mrow>
+                <msubsup><mi mathvariant="bold">d</mi><mi>i</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup>
+              </math>
+            </div>
+            <span class="eq-num">(11)</span>
+          </div>
+
+          <details class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5 text-xs">
+            <summary class="flex items-center justify-between font-semibold text-[var(--foreground)]">
+              <span>展开查看：12 维接触特征定义与 A1–A4 / v6 消融核心科学结论</span>
+              <span class="chevron text-[var(--muted-foreground)]">▶</span>
+            </summary>
+            <div class="mt-3 pt-3 border-t border-[var(--border)] space-y-2 text-[var(--muted-foreground)] leading-relaxed">
+              <p><strong class="text-[var(--foreground)]">12 维接触特征 <math><msub><mi mathvariant="bold">f</mi><mtext>contact</mtext></msub></math>（单 pass 计算）：</strong>
+                <span class="code-chip">[0]</span> 激活标志 <math><msub><mi>c</mi><mtext>act</mtext></msub></math>；
+                <span class="code-chip">[1]</span> 归一化最大穿透 <math><msub><mi>p</mi><mo>max</mo></msub><mo>/</mo><msub><mi>r</mi><mi>b</mi></msub></math>；
+                <span class="code-chip">[2..4]</span> 载荷加权有效法向 <math><msub><mi mathvariant="bold">n</mi><mtext>eff</mtext></msub></math>（<math><mi>O</mi><mo>(</mo><mn>3</mn><mo>)</mo></math> 等变）；
+                <span class="code-chip">[5]</span> 对数刚度比 <math><msub><mi>ρ</mi><mtext>stiff</mtext></msub></math>；
+                <span class="code-chip">[6..8]</span> 光滑切向滑移向量 <math><mo>tanh</mo><mo>(</mo><msub><mi mathvariant="bold">s</mi><mtext>eff</mtext></msub><mo>/</mo><mi>ϵ</mi><mo>)</mo></math>；
+                <span class="code-chip">[9]</span> 滑移幅值；
+                <span class="code-chip">[10]</span> 法向分离速度 <math><mo>tanh</mo><mo>(</mo><msub><mi>v</mi><mtext>sep</mtext></msub><mo>/</mo><msub><mi>r</mi><mi>b</mi></msub><mo>)</mo></math>；
+                <span class="code-chip">[11]</span> 对数摩擦 <math><msub><mo>log</mo><mn>10</mn></msub><mo>(</mo><mn>1</mn><mo>+</mo><msub><mi>μ</mi><mtext>avg</mtext></msub><mo>)</mo><mo>/</mo><mn>2</mn></math>。
+              </p>
+              <p><strong class="text-[var(--foreground)]">严格 A/B 消融结论（零样本 <span class="code-chip">TCLC_018</span>, <math><mi>μ</mi><mo>=</mo><mn>20</mn><mo>∼</mo><mn>25</mn></math>）：</strong>
+                原版 A1 在 Phase 1 即触发 <span class="text-[var(--error)] font-mono">NaN=1</span> 崩溃；而升级物理核 A2（水密凸包 + 迭代重查 + GPU CCD + IPC Lagged Load）直接以原版 9-ch 预训练权重实现 <strong>214–258 FPS、NaN=0、FinalFn=0.00 N</strong> 完整三步对折。相比早期外加 <math><mo>−</mo><mi>β</mi><mi mathvariant="bold">g</mi><mo>/</mo><msub><mi>h</mi><mtext>diag</mtext></msub></math> 脉冲项（会扰动动量历史），式 (11) 的<strong>零脉冲平滑乘法门控</strong>完全保留自由顶点上的原版拟牛顿动量，且与多指宽面夹持结合后，甚至可将工作摩擦降回预训练分布内的 <math><mi>μ</mi><mo>=</mo><mn>3.5</mn></math>！
+              </p>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- SECTION 4: MULTI-LAYER GRASPING (STAGE 25) -->
+      <section id="sec-multilayer" class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-5 sm:p-6 space-y-5">
+        <div class="border-b border-[var(--border)] pb-3.5">
+          <div class="text-xs font-mono text-[var(--primary)]">SECTION 04 · MULTI-LAYER CLOTH GRASPING (STAGE 25 CHAMPION PIPELINE)</div>
+          <h2 class="text-xl font-bold text-[var(--foreground)] mt-0.5">多层布料稳定抓取算法：P0 双向导纳 + P1 绞盘卷曲 + P2 夹持腔 + 68° 平行对夹</h2>
+        </div>
+
+        <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+          严格保留 DexGarmentLab <strong>原始水平长裤（<span class="code-chip">rot_y = 90°</span>）</strong>与 <strong>100% 纯 NeDO</strong>（不换姿势 hack、不绑定顶点），通过逐帧动力学审计定位出单手抓 4–17 层厚布滑脱/掉底层的四重根因，并逐一建立闭式物理算法：
+        </p>
+
+        <!-- SVG Schematic for P0 + P1 + P2 + 68 deg -->
+        <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 overflow-x-auto">
+          <div class="text-xs font-semibold text-[var(--foreground)] mb-3">多层布料对向夹持物理机制图（68° 等高平行对夹 + P1 绞盘包角 + P2 3.2 cm 夹持腔）</div>
+          <svg viewBox="0 0 860 270" class="w-full min-w-[640px] h-auto" role="img" aria-label="Multi-layer cloth grasping physics">
+            <!-- Table line -->
+            <line x1="28" y1="226" x2="832" y2="226" stroke="var(--border)" stroke-width="2"/>
+            <text x="42" y="246" fill="var(--muted-foreground)" font-size="12">解析桌面 y = 0.0 m（四指从自由边外侧 Y ≈ 0.2 cm 贴桌切入，零穿桌）</text>
+
+            <!-- P2 Opposing Pinch Cavity -->
+            <rect x="260" y="64" width="236" height="148" rx="18" fill="var(--primary)" fill-opacity="0.10" stroke="var(--primary)" stroke-width="2" stroke-dasharray="6 4"/>
+            <text x="378" y="84" fill="var(--primary)" font-size="12" font-weight="700" text-anchor="middle">P2 对向夹持腔 C_pinch（R_jaw = 3.2 cm）</text>
+            <text x="378" y="101" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">k_c: 300→900 (= k_b) · μ_c: 0.6→1.2 · Lagged VT/EE</text>
+
+            <!-- Upper Jaw: Thumb (with P1 Capstan curl) -->
+            <path d="M 190 95 L 330 112 Q 395 118 426 135 Q 438 142 426 150 Q 388 142 324 134 L 185 118 Z" fill="var(--chart-2)" fill-opacity="0.22" stroke="var(--chart-2)" stroke-width="2"/>
+            <text x="200" y="110" fill="var(--foreground)" font-size="12" font-weight="600">拇指 (R_Thumb)</text>
+
+            <!-- Lower Jaw: 4 Coplanar Fingers (6.25-8.4 cm wide, with P1 curl up) -->
+            <path d="M 190 198 L 340 198 Q 410 198 446 178 Q 458 171 446 164 Q 405 178 338 178 L 190 178 Z" fill="var(--chart-3)" fill-opacity="0.22" stroke="var(--chart-3)" stroke-width="2"/>
+            <text x="202" y="192" fill="var(--foreground)" font-size="12" font-weight="600">四指共面 (R_Fingers)</text>
+
+            <!-- 4 Cloth Layers curving inside jaw (U-bend Capstan wrap) -->
+            <path d="M 310 144 Q 395 144 432 154 Q 470 165 560 176 L 650 184" fill="none" stroke="var(--chart-1)" stroke-width="3.2"/>
+            <path d="M 310 151 Q 395 151 432 160 Q 470 170 560 182 L 650 190" fill="none" stroke="var(--chart-4)" stroke-width="3.2"/>
+            <path d="M 310 158 Q 395 158 432 166 Q 470 176 560 188 L 650 196" fill="none" stroke="var(--chart-5)" stroke-width="3.2"/>
+            <path d="M 310 165 Q 395 165 432 172 Q 470 182 560 194 L 650 202" fill="none" stroke="var(--success)" stroke-width="3.2"/>
+
+            <!-- Free edge annotation -->
+            <line x1="306" y1="138" x2="306" y2="174" stroke="var(--warning)" stroke-width="2" stroke-dasharray="3 2"/>
+            <text x="294" y="156" fill="var(--warning)" font-size="12" text-anchor="end">自由边切入</text>
+
+            <!-- Capstan angle callout -->
+            <circle cx="436" cy="158" r="18" fill="none" stroke="var(--warning)" stroke-width="1.5" stroke-dasharray="3 2"/>
+            <text x="506" y="128" fill="var(--warning)" font-size="12" font-weight="600">P1 末节绞盘卷曲</text>
+            <text x="506" y="145" fill="var(--muted-foreground)" font-size="12">+0.22 / +0.18 rad → T ∝ e^(μθ)</text>
+            <line x1="454" y1="150" x2="500" y2="132" stroke="var(--warning)" stroke-width="1.2"/>
+
+            <!-- Force arrows P0 -->
+            <line x1="362" y1="126" x2="362" y2="142" stroke="var(--chart-2)" stroke-width="2.5"/>
+            <polygon points="362,145 357,137 367,137" fill="var(--chart-2)"/>
+            <line x1="362" y1="186" x2="362" y2="170" stroke="var(--chart-3)" stroke-width="2.5"/>
+            <polygon points="362,167 357,175 367,175" fill="var(--chart-3)"/>
+
+            <!-- Right Side Summary Card inside SVG -->
+            <rect x="668" y="34" width="176" height="176" rx="10" fill="var(--card)" stroke="var(--border)" stroke-width="1.2"/>
+            <text x="756" y="56" fill="var(--foreground)" font-size="12" font-weight="700" text-anchor="middle">四重物理协同</text>
+            <text x="680" y="78" fill="var(--primary)" font-size="12" font-weight="600">P0 双向导纳</text>
+            <text x="680" y="95" fill="var(--muted-foreground)" font-size="12">F_pinch = min(F_t, F_f)</text>
+            <text x="680" y="117" fill="var(--warning)" font-size="12" font-weight="600">P1 绞盘形封闭</text>
+            <text x="680" y="134" fill="var(--muted-foreground)" font-size="12">p &gt; 0.65 二次平滑微卷</text>
+            <text x="680" y="156" fill="var(--success)" font-size="12" font-weight="600">P2 弹簧刚度匹配</text>
+            <text x="680" y="173" fill="var(--muted-foreground)" font-size="12">k_b - k_c - k_c - k_b 等压</text>
+            <text x="680" y="196" fill="var(--chart-2)" font-size="12" font-weight="600">68° 腕俯仰 |ΔY|≤2.5mm</text>
+
+            <!-- 68 deg indicator on left -->
+            <rect x="26" y="34" width="152" height="60" rx="8" fill="var(--card)" stroke="var(--border)" stroke-width="1.2"/>
+            <text x="102" y="56" fill="var(--foreground)" font-size="12" font-weight="600" text-anchor="middle">68° 等高平行对夹</text>
+            <text x="102" y="76" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">p ∈ [0,1] 齐平零穿桌</text>
+          </svg>
+        </div>
+
+        <!-- P0, P1, P2, 68 deg Equations -->
+        <div class="space-y-4">
+          <!-- P0 -->
+          <div class="space-y-2">
+            <h3 class="text-base font-semibold text-[var(--foreground)]">4.1 P0：四通道去重传感与双向闭环导纳夹持（<span class="code-chip">run_gam_nedo_xhand_fold.py</span>）</h3>
+            <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+              Top-K 多槽可能使同一顶点同时触发相邻两指节接触；因此先在四通道 <span class="code-chip">[R_Thumb, R_Fingers, L_Thumb, L_Fingers]</span> 内逐顶点取最大法向力去重，再以两侧最小值定义真实对向夹持力（避免单侧压桌面产生虚假高读数）：
+            </p>
+            <div class="eq-block">
+              <div class="eq-math">
+                <math display="block">
+                  <msub><mi>F</mi><mtext>side</mtext></msub><mo>=</mo><munder><mo>∑</mo><mi>i</mi></munder><munder><mo>max</mo><mrow><mi>c</mi><mo>∈</mo><msub><mi mathvariant="script">S</mi><mtext>side</mtext></msub></mrow></munder><msub><mi>k</mi><mi>b</mi></msub><mo>max</mo><mo>(</mo><msub><mi>r</mi><mi>b</mi></msub><mo>−</mo><msub><mi>g</mi><mrow><mi>i</mi><mo>,</mo><mi>c</mi></mrow></msub><mo>,</mo><mn>0</mn><mo>)</mo>
+                  <mo>,</mo><mspace width="1.1em"/>
+                  <msub><mi>F</mi><mtext>pinch</mtext></msub><mo>=</mo><mo>min</mo><mo>(</mo><msub><mi>F</mi><mtext>thumb</mtext></msub><mo>,</mo><mspace width="0.2em"/><msub><mi>F</mi><mtext>fingers</mtext></msub><mo>)</mo>
+                  <mo>,</mo><mspace width="1.1em"/>
+                  <msub><mi>F</mi><mtext>tot</mtext></msub><mo>=</mo><msub><mi>F</mi><mtext>thumb</mtext></msub><mo>+</mo><msub><mi>F</mi><mtext>fingers</mtext></msub>
+                </math>
+              </div>
+              <span class="eq-num">(12)</span>
+            </div>
+            <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+              设定目标对向力 <math><msub><mi>F</mi><mtext>tgt</mtext></msub><mo>=</mo><mn>0.90</mn><mspace width="0.1em"/><msub><mi>F</mi><mtext>limit</mtext></msub></math> 与防卡死安全上限 <math><msub><mi>F</mi><mtext>safe</mtext></msub><mo>=</mo><mn>3.0</mn><mspace width="0.1em"/><msub><mi>F</mi><mtext>limit</mtext></msub></math>，实际闭合度 <math><mi>p</mi></math> 按如下双向导纳律更新（布料在空中变薄时自动补夹、过压时微退、张手立即归零）：
+            </p>
+            <div class="eq-block">
+              <div class="eq-math">
+                <math display="block">
+                  <msup><mi>p</mi><mrow><mi>n</mi><mo>+</mo><mn>1</mn></mrow></msup>
+                  <mo>=</mo>
+                  <mrow><mo>{</mo><mtable columnalign="left left">
+                    <mtr><mtd><msub><mi>p</mi><mtext>cmd</mtext></msub></mtd><mtd><mo>,</mo><mspace width="0.4em"/><msub><mi>p</mi><mtext>cmd</mtext></msub><mo>≤</mo><mn>0.05</mn><mspace width="0.3em"/><mo>∨</mo><mspace width="0.3em"/><msub><mi>p</mi><mtext>cmd</mtext></msub><mo>&lt;</mo><msup><mi>p</mi><mi>n</mi></msup><mo>−</mo><mn>0.02</mn><mtext>（即时释放零粘手）</mtext></mtd></mtr>
+                    <mtr><mtd><mo>max</mo><mo>(</mo><mn>0.35</mn><mo>,</mo><mspace width="0.2em"/><msup><mi>p</mi><mi>n</mi></msup><mo>−</mo><mn>0.008</mn><mo>)</mo></mtd><mtd><mo>,</mo><mspace width="0.4em"/><msub><mi>F</mi><mtext>tot</mtext></msub><mo>&gt;</mo><msub><mi>F</mi><mtext>safe</mtext></msub><mtext>（过压退让保护）</mtext></mtd></mtr>
+                    <mtr><mtd><mtext>clamp</mtext><mrow><mo>(</mo><msup><mi>p</mi><mi>n</mi></msup><mo>+</mo><mtext>clamp</mtext><mo>(</mo><mn>0.015</mn><mfrac><mrow><msub><mi>F</mi><mtext>tgt</mtext></msub><mo>−</mo><msub><mi>F</mi><mtext>pinch</mtext></msub></mrow><msub><mi>F</mi><mtext>tgt</mtext></msub></mfrac><mo>,</mo><mspace width="0.15em"/><mo>−</mo><mn>0.004</mn><mo>,</mo><mspace width="0.15em"/><mo>+</mo><mn>0.015</mn><mo>)</mo><mo>,</mo><mspace width="0.2em"/><mn>0</mn><mo>,</mo><mspace width="0.2em"/><msub><mi>p</mi><mtext>cmd</mtext></msub><mo>)</mo></mrow></mtd><mtd><mo>,</mo><mspace width="0.4em"/><mtext>双向导纳伺服</mtext></mtd></mtr>
+                  </mtable></mrow>
+                </math>
+              </div>
+              <span class="eq-num">(13)</span>
+            </div>
+          </div>
+
+          <!-- P1 -->
+          <div class="space-y-2">
+            <h3 class="text-base font-semibold text-[var(--foreground)]">4.2 P1：末节绞盘卷曲形封闭（Capstan Form-Closure，<span class="code-chip">xhand_kinematics.py</span>）</h3>
+            <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+              当闭合度越过 <math><mi>p</mi><mo>=</mo><mn>0.65</mn></math> 时，CPU/GPU FK 同步激活末节指骨二次光滑微卷，在夹口内诱发柔和 U 形折弯包角 <math><mi>θ</mi></math>，依据<strong>欧拉-艾特尔魏因绞盘方程（Capstan Equation）</strong>实现指数级抓持力放大，释放时 <math><mi>ξ</mi><mo>(</mo><mn>0</mn><mo>)</mo><mo>=</mo><mn>0</mn></math> 完全回直无勾挂：
+            </p>
+            <div class="eq-block">
+              <div class="eq-math">
+                <math display="block">
+                  <mi>ξ</mi><mo>(</mo><mi>p</mi><mo>)</mo><mo>=</mo><msup><mrow><mo>[</mo><mo>max</mo><mo>(</mo><mn>0</mn><mo>,</mo><mspace width="0.2em"/><mfrac><mrow><mi>p</mi><mo>−</mo><mn>0.65</mn></mrow><mn>0.35</mn></mfrac><mo>)</mo><mo>]</mo></mrow><mn>2</mn></msup>
+                  <mo>,</mo><mspace width="0.9em"/>
+                  <mi>Δ</mi><msub><mi>q</mi><mtext>fingers</mtext></msub><mo>=</mo><mn>0.22</mn><mspace width="0.1em"/><mi>ξ</mi><mo>(</mo><mi>p</mi><mo>)</mo>
+                  <mo>,</mo><mspace width="0.6em"/>
+                  <mi>Δ</mi><msub><mi>q</mi><mtext>thumb</mtext></msub><mo>=</mo><mn>0.18</mn><mspace width="0.1em"/><mi>ξ</mi><mo>(</mo><mi>p</mi><mo>)</mo>
+                  <mo>,</mo><mspace width="0.9em"/>
+                  <msub><mi>T</mi><mtext>hold</mtext></msub><mo>=</mo><msub><mi>T</mi><mn>0</mn></msub><mspace width="0.1em"/><msup><mi>e</mi><mrow><msub><mi>μ</mi><mtext>eff</mtext></msub><mi>θ</mi></mrow></msup>
+                </math>
+              </div>
+              <span class="eq-num">(14)</span>
+            </div>
+          </div>
+
+          <!-- P2 -->
+          <div class="space-y-2">
+            <h3 class="text-base font-semibold text-[var(--foreground)]">4.3 P2：对向夹持腔层间刚度匹配与 IPC 滞后层间摩擦（<span class="code-chip">kernels.py / contact_aware_nedo.py</span>）</h3>
+            <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+              对于 <math><mi>N</mi></math> 层堆叠布料，指尖法向压紧力需通过串联接触弹簧链 <math><msub><mi>k</mi><mi>b</mi></msub><mo>−</mo><msub><mi>k</mi><mi>c</mi></msub><mo>−</mo><mo>⋯</mo><mo>−</mo><msub><mi>k</mi><mi>c</mi></msub><mo>−</mo><msub><mi>k</mi><mi>b</mi></msub></math> 逐层向中央传递。原版 <math><msub><mi>k</mi><mi>c</mi></msub><mo>=</mo><mn>300</mn><mo>≪</mo><msub><mi>k</mi><mi>b</mi></msub><mo>=</mo><mn>900</mn></math> 会导致压缩量被柔软的内层吸收而无法建立足够法向载荷，且单面 <span class="code-chip">body_query</span> 在 <math><msub><mi>r</mi><mtext>cull</mtext></msub><mo>≈</mo><mn>1.35</mn><mtext> cm</mtext></math> 截断覆盖不到中间层。我们直接以活跃闭合手的拇指与四指粗 AABB 对向交集定义无闪烁夹持腔：
+            </p>
+            <div class="eq-block">
+              <div class="eq-math">
+                <math display="block">
+                  <msub><mi mathvariant="script">C</mi><mtext>pinch</mtext></msub>
+                  <mo>=</mo>
+                  <mrow><mo>{</mo>
+                    <msub><mi mathvariant="bold">x</mi><mi>i</mi></msub><mspace width="0.3em"/><mo>|</mo><mspace width="0.3em"/>
+                    <msub><mi>y</mi><mi>i</mi></msub><mo>&gt;</mo><mn>2</mn><mtext> mm</mtext>
+                    <mspace width="0.3em"/><mo>∧</mo><mspace width="0.3em"/>
+                    <mtext>dist</mtext><mo>(</mo><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub><mo>,</mo><msub><mtext>AABB</mtext><mtext>thumb</mtext></msub><mo>)</mo><mo>≤</mo><msub><mi>R</mi><mtext>jaw</mtext></msub>
+                    <mspace width="0.3em"/><mo>∧</mo><mspace width="0.3em"/>
+                    <mtext>dist</mtext><mo>(</mo><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub><mo>,</mo><msub><mtext>AABB</mtext><mtext>fingers</mtext></msub><mo>)</mo><mo>≤</mo><msub><mi>R</mi><mtext>jaw</mtext></msub>
+                    <mspace width="0.3em"/><mo>∧</mo><mspace width="0.3em"/>
+                    <msub><mi>μ</mi><mtext>hand</mtext></msub><mo>&gt;</mo><mn>0.5</mn>
+                  <mo>}</mo></mrow>
+                </math>
+              </div>
+              <span class="eq-num">(15)</span>
+            </div>
+            <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+              取 <math><msub><mi>R</mi><mtext>jaw</mtext></msub><mo>=</mo><mn>3.2</mn><mtext> cm</mtext></math>，对任意含顶点落入 <math><msub><mi mathvariant="script">C</mi><mtext>pinch</mtext></msub></math> 的 VT/EE 自碰撞对，匹配法向刚度至 <math><msub><mi>k</mi><mi>b</mi></msub></math>、提升层间摩擦并施加滞后法向载荷下界（张手时 <math><msub><mi>μ</mi><mtext>hand</mtext></msub><mo>→</mo><mn>0.15</mn><mo>⇒</mo><msub><mi mathvariant="script">C</mi><mtext>pinch</mtext></msub><mo>=</mo><mo>∅</mo></math> 零残留）：
+            </p>
+            <div class="eq-block">
+              <div class="eq-math">
+                <math display="block">
+                  <msubsup><mi>k</mi><mi>c</mi><mtext>eff</mtext></msubsup><mo>=</mo><msub><mi>α</mi><mi>k</mi></msub><msub><mi>k</mi><mi>c</mi></msub><mo>=</mo><mn>3.0</mn><mo>×</mo><mn>300</mn><mo>=</mo><mn>900</mn><mo>=</mo><msub><mi>k</mi><mi>b</mi></msub>
+                  <mo>,</mo><mspace width="0.9em"/>
+                  <msubsup><mi>μ</mi><mi>c</mi><mtext>eff</mtext></msubsup><mo>=</mo><msub><mi>α</mi><mi>μ</mi></msub><msub><mi>μ</mi><mi>c</mi></msub><mo>=</mo><mn>2.0</mn><mo>×</mo><mn>0.60</mn><mo>=</mo><mn>1.20</mn>
+                  <mo>,</mo><mspace width="0.9em"/>
+                  <msubsup><mi>λ</mi><mi>c</mi><mtext>eff</mtext></msubsup><mo>=</mo><mo>max</mo><mo>(</mo><msub><mi>λ</mi><mi>c</mi></msub><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo><mo>,</mo><mspace width="0.2em"/><msub><mover><mi>λ</mi><mo>~</mo></mover><mi>c</mi></msub><mo>(</mo><msup><mi mathvariant="bold">x</mi><mrow><mo>(</mo><mi>s</mi><mo>)</mo></mrow></msup><mo>)</mo><mo>)</mo>
+                </math>
+              </div>
+              <span class="eq-num">(16)</span>
+            </div>
+          </div>
+
+          <!-- 68 deg & Edge Topology -->
+          <div class="space-y-2">
+            <h3 class="text-base font-semibold text-[var(--foreground)]">4.4 68° 等高平行对夹运动学与自由边法向切入拓扑</h3>
+            <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+              将右手腕基准旋转矩阵标定为俯仰角 <math><mi>ϕ</mi><mo>=</mo><msup><mn>68</mn><mo>∘</mo></msup></math>（以多层工作中心 <math><mi>p</mi><mo>=</mo><mn>0.75</mn></math> 校准），消除旧 <math><msup><mn>30</mn><mo>∘</mo></msup></math> 腕角带来的 <math><mo>+</mo><mn>1.7</mn><mtext> cm</mtext></math> 拇指悬空剪刀错位与 <math><mo>−</mo><mn>2.7</mn><mtext> cm</mtext></math> 四指穿桌，全行程 <math><mi>p</mi><mo>∈</mo><mo>[</mo><mn>0</mn><mo>,</mo><mn>1</mn><mo>]</mo></math> 保持 <math><mo>|</mo><msub><mi>y</mi><mtext>thumb</mtext></msub><mo>−</mo><msub><mi>y</mi><mtext>fingers</mtext></msub><mo>|</mo><mo>≤</mo><mn>2.5</mn><mtext> mm</mtext></math>；并在长裤 Phase 2 旋转 <math><mtext>yaw</mtext><mo>=</mo><mo>±</mo><mi>π</mi><mo>/</mo><mn>2</mn></math>，令 8.4 cm 宽共面五指从自由裤脚边外侧贴桌切入（<math><mi>Y</mi><mo>≈</mo><mn>0.2</mn><mtext> cm</mtext></math>），从拓扑上包抄底层与顶层。
+            </p>
+          </div>
+        </div>
+
+        <!-- Interactive Physics Formula Lab -->
+        <div class="rounded-xl bg-[var(--content)] border border-[var(--border)] p-4 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="text-xs font-mono text-[var(--primary)]">INTERACTIVE PHYSICS LAB</div>
+              <div class="text-sm font-semibold text-[var(--foreground)]">交互式多层抓取力学公式验算台（P0 + P1 Capstan + P2 弹簧链）</div>
+            </div>
+            <button id="lab-reset" class="px-2.5 py-1 rounded-lg text-xs border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] hover:border-[var(--primary)]">恢复 Stage 25 冠军参数</button>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+            <div class="space-y-3 text-xs">
+              <div>
+                <div class="flex justify-between mb-1">
+                  <label for="sl-mu" class="text-[var(--muted-foreground)]">层间有效摩擦系数 <math><msubsup><mi>μ</mi><mi>c</mi><mtext>eff</mtext></msubsup></math></label>
+                  <span id="val-mu" class="font-mono font-semibold text-[var(--foreground)] tabular-nums">1.20</span>
+                </div>
+                <input id="sl-mu" type="range" min="0.40" max="1.80" step="0.05" value="1.20" class="w-full accent-[var(--primary)]"/>
+              </div>
+              <div>
+                <div class="flex justify-between mb-1">
+                  <label for="sl-theta" class="text-[var(--muted-foreground)]">P1 绞盘 U 形包角 <math><mi>θ</mi></math>（度）</label>
+                  <span id="val-theta" class="font-mono font-semibold text-[var(--foreground)] tabular-nums">26°</span>
+                </div>
+                <input id="sl-theta" type="range" min="0" max="45" step="1" value="26" class="w-full accent-[var(--primary)]"/>
+              </div>
+              <div>
+                <div class="flex justify-between mb-1">
+                  <label for="sl-kratio" class="text-[var(--muted-foreground)]">P2 刚度匹配比 <math><msubsup><mi>k</mi><mi>c</mi><mtext>eff</mtext></msubsup><mo>/</mo><msub><mi>k</mi><mi>b</mi></msub></math></label>
+                  <span id="val-kratio" class="font-mono font-semibold text-[var(--foreground)] tabular-nums">1.00 (900/900)</span>
+                </div>
+                <input id="sl-kratio" type="range" min="0.20" max="1.20" step="0.05" value="1.00" class="w-full accent-[var(--primary)]"/>
+              </div>
+              <div>
+                <div class="flex justify-between mb-1">
+                  <label for="sl-flimit" class="text-[var(--muted-foreground)]">P0 目标夹力上限 <math><msub><mi>F</mi><mtext>limit</mtext></msub></math>（N）</label>
+                  <span id="val-flimit" class="font-mono font-semibold text-[var(--foreground)] tabular-nums">65 N</span>
+                </div>
+                <input id="sl-flimit" type="range" min="30" max="100" step="5" value="65" class="w-full accent-[var(--primary)]"/>
+              </div>
+            </div>
+
+            <!-- Live Readouts & Mini Bar Chart -->
+            <div class="rounded-xl bg-[var(--card)] border border-[var(--border)] p-3.5 space-y-3">
+              <div class="grid grid-cols-2 gap-2.5 text-xs">
+                <div class="p-2.5 rounded-lg bg-[var(--background)] border border-[var(--border)]">
+                  <div class="text-[var(--muted-foreground)]">P1 绞盘放大倍率 <math><msup><mi>e</mi><mrow><mi>μ</mi><mi>θ</mi></mrow></msup></math></div>
+                  <div id="out-capstan" class="text-lg font-bold font-mono text-[var(--primary)] tabular-nums mt-0.5">1.72×</div>
+                </div>
+                <div class="p-2.5 rounded-lg bg-[var(--background)] border border-[var(--border)]">
+                  <div class="text-[var(--muted-foreground)]">P0 串联 4 层有效等效刚度</div>
+                  <div id="out-keff" class="text-lg font-bold font-mono text-[var(--chart-2)] tabular-nums mt-0.5">180 N/m</div>
+                </div>
+                <div class="p-2.5 rounded-lg bg-[var(--background)] border border-[var(--border)]">
+                  <div class="text-[var(--muted-foreground)]">中心层最大抗滑切向力</div>
+                  <div id="out-fhold" class="text-lg font-bold font-mono text-[var(--success)] tabular-nums mt-0.5">120.7 N</div>
+                </div>
+                <div class="p-2.5 rounded-lg bg-[var(--background)] border border-[var(--border)]">
+                  <div class="text-[var(--muted-foreground)]">理论满层稳定抓持估算</div>
+                  <div id="out-layers" class="text-lg font-bold font-mono text-[var(--chart-4)] tabular-nums mt-0.5">~12 层</div>
+                </div>
+              </div>
+              <div class="space-y-1 text-xs">
+                <div class="flex justify-between text-[var(--muted-foreground)]">
+                  <span>相对原版基准（<math><msub><mi>μ</mi><mi>c</mi></msub><mo>=</mo><mn>0.6</mn><mo>,</mo><mi>θ</mi><mo>=</mo><msup><mn>0</mn><mo>∘</mo></msup><mo>,</mo><msub><mi>k</mi><mi>c</mi></msub><mo>/</mo><msub><mi>k</mi><mi>b</mi></msub><mo>=</mo><mn>0.33</mn></math>）综合握持裕度</span>
+                  <span id="out-gain-txt" class="font-mono font-semibold text-[var(--success)]">+4.2×</span>
+                </div>
+                <div class="w-full h-2.5 rounded-full bg-[var(--background)] border border-[var(--border)] overflow-hidden">
+                  <div id="out-gain-bar" class="h-full rounded-full bg-[var(--primary)] transition-all duration-200" style="width: 72%;"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 5: MULTIPHYSICS UNIFICATION -->
+      <section id="sec-multiphysics" class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-5 sm:p-6 space-y-5">
+        <div class="border-b border-[var(--border)] pb-3.5">
+          <div class="text-xs font-mono text-[var(--primary)]">SECTION 05 · UNIFIED MULTIPHYSICS EXTENSIONS (STAGE 1–14)</div>
+          <h2 class="text-xl font-bold text-[var(--foreground)] mt-0.5">多物理场统一势能扩展：刚体 SVD、密封气囊、6-DOF 双向耦合与 AVBD/V-Cycle</h2>
+        </div>
+
+        <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+          利用原版 NeDO <strong>“只需梯度即可优化任意势能”</strong>的核心范式，我们在 <span class="code-chip">unified_nedo.py</span>、<span class="code-chip">rigid_body.py</span> 与 <span class="code-chip">nedo_contact_vcycle.py</span> 中将单一预训练网络拓展至全统一刚-柔-布-气耦合仿真：
+        </p>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <!-- 5.1 Rigid SE(3) SVD -->
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 space-y-2.5">
+            <div class="text-xs font-mono text-[var(--primary)]">5.1 统一刚体 SE(3) 形状匹配势能（包络定理梯度）</div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              将刚体与软体、布料放入同一个 GNN 节点图与同一个 DAT 碰撞器。定义极分解形状匹配势能，借助 Warp 原生 <span class="code-chip">wp.svd3</span> 求最优旋转 <math><msup><mi mathvariant="bold">R</mi><mo>*</mo></msup><mo>=</mo><mi mathvariant="bold">U</mi><mspace width="0.1em"/><mtext>diag</mtext><mo>(</mo><mn>1</mn><mo>,</mo><mn>1</mn><mo>,</mo><mo>det</mo><mo>(</mo><mi mathvariant="bold">U</mi><msup><mi mathvariant="bold">V</mi><mo>⊤</mo></msup><mo>)</mo><mo>)</mo><msup><mi mathvariant="bold">V</mi><mo>⊤</mo></msup></math>（其中 <math><mi mathvariant="bold">A</mi><mo>=</mo><mo>∑</mo><msub><mi>m</mi><mi>i</mi></msub><mo>(</mo><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub><mo>−</mo><msup><mi mathvariant="bold">c</mi><mo>*</mo></msup><mo>)</mo><msubsup><mi mathvariant="bold">r</mi><mi>i</mi><mo>⊤</mo></msubsup></math>）。
+            </p>
+            <div class="eq-block !my-1 !p-2.5">
+              <div class="eq-math">
+                <math display="block">
+                  <msub><mi>E</mi><mtext>rigid</mtext></msub><mo>=</mo><munder><mo>min</mo><mrow><mi mathvariant="bold">R</mi><mo>∈</mo><mi>SO</mi><mo>(</mo><mn>3</mn><mo>)</mo><mo>,</mo><mi mathvariant="bold">c</mi></mrow></munder><mfrac><msub><mi>k</mi><mi>r</mi></msub><mn>2</mn></mfrac><munder><mo>∑</mo><mi>i</mi></munder><msub><mi>m</mi><mi>i</mi></msub><msup><mrow><mo>‖</mo><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub><mo>−</mo><mi mathvariant="bold">R</mi><msub><mi mathvariant="bold">r</mi><mi>i</mi></msub><mo>−</mo><mi mathvariant="bold">c</mi><mo>‖</mo></mrow><mn>2</mn></msup>
+                </math>
+              </div>
+              <span class="eq-num">(17)</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              由<strong>包络定理</strong>（极值点处 <math><mo>∂</mo><mi>E</mi><mo>/</mo><mo>∂</mo><msup><mi mathvariant="bold">R</mi><mo>*</mo></msup><mo>=</mo><mn>0</mn><mo>,</mo><mspace width="0.2em"/><mo>∂</mo><mi>E</mi><mo>/</mo><mo>∂</mo><msup><mi mathvariant="bold">c</mi><mo>*</mo></msup><mo>=</mo><mn>0</mn></math>），无需对 SVD 反向求导即得精确解析梯度：
+              <math><msub><mo>∇</mo><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub></msub><msub><mi>E</mi><mtext>rigid</mtext></msub><mo>=</mo><msub><mi>k</mi><mi>r</mi></msub><msub><mi>m</mi><mi>i</mi></msub><mo>(</mo><msub><mi mathvariant="bold">x</mi><mi>i</mi></msub><mo>−</mo><msup><mi mathvariant="bold">R</mi><mo>*</mo></msup><msub><mi mathvariant="bold">r</mi><mi>i</mi></msub><mo>−</mo><msup><mi mathvariant="bold">c</mi><mo>*</mo></msup><mo>)</mo></math>。自由刚体撞击稳态形变误差仅 <strong>0.27 mm</strong>，提速至 <strong>458.0 Hz</strong>。
+            </p>
+          </div>
+
+          <!-- 5.2 Sealed Airbag -->
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 space-y-2.5">
+            <div class="text-xs font-mono text-[var(--primary)]">5.2 密封充气袋理想气体内压势能（散度定理梯度）</div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              针对封装软体 Bunny 的密封透明充气袋，在单次 CUDA Graph 内通过离散散度定理实时累加封闭体积 <math><msub><mi>V</mi><mtext>bag</mtext></msub><mo>=</mo><mfrac><mn>1</mn><mn>6</mn></mfrac><msub><mo>∑</mo><mrow><mo>(</mo><mi>a</mi><mo>,</mo><mi>b</mi><mo>,</mo><mi>c</mi><mo>)</mo></mrow></msub><msub><mi mathvariant="bold">x</mi><mi>a</mi></msub><mo>⋅</mo><mo>(</mo><msub><mi mathvariant="bold">x</mi><mi>b</mi></msub><mo>×</mo><msub><mi mathvariant="bold">x</mi><mi>c</mi></msub><mo>)</mo></math> 并扣除内部实体体积 <math><msub><mi>V</mi><mtext>air</mtext></msub><mo>=</mo><msub><mi>V</mi><mtext>bag</mtext></msub><mo>−</mo><msub><mi>V</mi><mtext>solid</mtext></msub></math>：
+            </p>
+            <div class="eq-block !my-1 !p-2.5">
+              <div class="eq-math">
+                <math display="block">
+                  <msub><mi>E</mi><mtext>air</mtext></msub><mo>=</mo><mfrac><msub><mi>k</mi><mtext>air</mtext></msub><mrow><mn>2</mn><msub><mi>V</mi><mrow><mtext>air</mtext><mo>,</mo><mn>0</mn></mrow></msub></mrow></mfrac><msup><mrow><mo>(</mo><msub><mi>V</mi><mtext>air</mtext></msub><mo>−</mo><msub><mi>V</mi><mrow><mtext>air</mtext><mo>,</mo><mn>0</mn></mrow></msub><mo>)</mo></mrow><mn>2</mn></msup>
+                  <mo>,</mo><mspace width="0.7em"/>
+                  <msub><mo>∇</mo><msub><mi mathvariant="bold">x</mi><mi>a</mi></msub></msub><msub><mi>E</mi><mtext>air</mtext></msub><mo>=</mo><mfrac><mrow><mo>∂</mo><msub><mi>E</mi><mtext>air</mtext></msub></mrow><mrow><mn>6</mn><mspace width="0.1em"/><mo>∂</mo><mi>V</mi></mrow></mfrac><mo>(</mo><msub><mi mathvariant="bold">x</mi><mi>b</mi></msub><mo>×</mo><msub><mi mathvariant="bold">x</mi><mi>c</mi></msub><mo>)</mo>
+                </math>
+              </div>
+              <span class="eq-num">(18)</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              额外计算开销仅 <strong>&lt; 0.15 ms/步</strong>，五指挤压时内压从 +1.3 Pa 跃升至 <strong>+24.1 Pa</strong>，袋身自然鼓胀且零穿袋（整步 <strong>214.1 Hz</strong>）。
+            </p>
+          </div>
+
+          <!-- 5.3 6-DOF Implicit PD & Rigid-Rigid -->
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 space-y-2.5">
+            <div class="text-xs font-mono text-[var(--primary)]">5.3 严格 6-DOF 隐式 PD 刚体双向耦合 + GPU 刚体互碰</div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              解决细长指节转动惯量极小导致的显式发散：构建无条件稳定 3×3 隐式旋转 PD 线性方程，并严格按牛顿第三定律回传接触反力与力矩 <math><mo>(</mo><mo>−</mo><mo>∑</mo><msub><mi mathvariant="bold">f</mi><mi>c</mi></msub><mo>,</mo><mspace width="0.2em"/><mo>−</mo><mo>∑</mo><msub><mi mathvariant="bold">r</mi><mi>c</mi></msub><mo>×</mo><msub><mi mathvariant="bold">f</mi><mi>c</mi></msub><mo>)</mo></math>：
+            </p>
+            <div class="eq-block !my-1 !p-2.5">
+              <div class="eq-math">
+                <math display="block">
+                  <mrow><mo>(</mo><msub><mi mathvariant="bold">I</mi><mi>w</mi></msub><mo>+</mo><msup><mi>h</mi><mn>2</mn></msup><msub><mi>k</mi><mrow><mi>p</mi><mo>,</mo><mi>r</mi></mrow></msub><mi mathvariant="bold">I</mi><mo>+</mo><mi>h</mi><msub><mi>k</mi><mrow><mi>d</mi><mo>,</mo><mi>r</mi></mrow></msub><mi mathvariant="bold">I</mi><mo>)</mo></mrow><msup><mi mathvariant="bold">ω</mi><mrow><mi>n</mi><mo>+</mo><mn>1</mn></mrow></msup>
+                  <mo>=</mo>
+                  <msub><mi mathvariant="bold">I</mi><mi>w</mi></msub><msup><mi mathvariant="bold">ω</mi><mi>n</mi></msup><mo>+</mo><mi>h</mi><mrow><mo>(</mo><msub><mi>k</mi><mrow><mi>p</mi><mo>,</mo><mi>r</mi></mrow></msub><msub><mi mathvariant="bold">e</mi><mi>θ</mi></msub><mo>+</mo><msub><mi mathvariant="bold">τ</mi><mtext>contact</mtext></msub><mo>)</mo></mrow>
+                </math>
+              </div>
+              <span class="eq-num">(19)</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              叠加 Warp GPU 8 轮 Gauss-Seidel/XPBD 刚体-刚体碰撞（Sphere/OBB），将 24 体雪崩场景刚体互穿从 <strong>39.6 mm → 0.0–0.8 mm</strong>。
+            </p>
+          </div>
+
+          <!-- 5.4 AVBD + V-Cycle + Anti-Inversion -->
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 space-y-2.5">
+            <div class="text-xs font-mono text-[var(--primary)]">5.4 体网格 AVBD 增广拉格朗日 + V-Cycle + 抗翻转安全层</div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              针对 100:1 大质量比体网格挤压（<span class="code-chip">nedo_contact_vcycle.py</span>，布料求解自动旁路保持 100% 纯 NeDO）：引入物体级 Super-Node 低频广播、步间 Warm-Start 的 AVBD 对偶乘子与逐四面体雅可比抗翻转步长滤层：
+            </p>
+            <div class="eq-block !my-1 !p-2.5">
+              <div class="eq-math">
+                <math display="block">
+                  <msubsup><mi>λ</mi><mi>c</mi><mrow><mo>(</mo><mi>k</mi><mo>+</mo><mn>1</mn><mo>)</mo></mrow></msubsup><mo>=</mo><mtext>clamp</mtext><mo>(</mo><msubsup><mi>λ</mi><mi>c</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msubsup><mo>+</mo><mn>0.22</mn><msub><mi>k</mi><mi>c</mi></msub><msub><mi>p</mi><mi>c</mi></msub><mo>,</mo><mspace width="0.15em"/><mn>0</mn><mo>,</mo><mspace width="0.15em"/><msub><mi>λ</mi><mo>max</mo></msub><mo>)</mo>
+                  <mo>,</mo><mspace width="0.6em"/>
+                  <msub><mi>α</mi><mi>i</mi></msub><mo>=</mo><munder><mo>min</mo><mrow><mi>t</mi><mo>∋</mo><mi>i</mi></mrow></munder><mfrac><mrow><msubsup><mi>J</mi><mtext>cur</mtext><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msubsup><mo>−</mo><msub><mi>J</mi><mo>min</mo></msub></mrow><mrow><msubsup><mi>J</mi><mtext>cur</mtext><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msubsup><mo>−</mo><msubsup><mi>J</mi><mtext>prop</mtext><mrow><mo>(</mo><mi>t</mi><mo>)</mo></mrow></msubsup></mrow></mfrac>
+                </math>
+              </div>
+              <span class="eq-num">(20)</span>
+            </div>
+            <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">
+              配合接触面乒乓阻尼门（<math><mo>⟨</mo><mi>Δ</mi><msup><mi mathvariant="bold">x</mi><mrow><mo>(</mo><mi>k</mi><mo>)</mo></mrow></msup><mo>,</mo><mi>Δ</mi><msup><mi mathvariant="bold">x</mi><mrow><mo>(</mo><mi>k</mi><mo>−</mo><mn>1</mn><mo>)</mo></mrow></msup><mo>⟩</mo><mo>&lt;</mo><mn>0</mn><mo>⇒</mo><mo>×</mo><mn>0.5</mn></math>），100:1 液压重压穿透仅 <strong>0.22 mm</strong>、翻转 <strong>0.00%</strong>。
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 6: GPU & DUAL CUDA GRAPH -->
+      <section id="sec-gpu" class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-5 sm:p-6 space-y-5">
+        <div class="border-b border-[var(--border)] pb-3.5">
+          <div class="text-xs font-mono text-[var(--primary)]">SECTION 06 · GPU SYSTEM ENGINEERING &amp; MICRO-OPTIMIZATIONS (STAGE 23 / 25)</div>
+          <h2 class="text-xl font-bold text-[var(--foreground)] mt-0.5">全 GPU 零同步管线、双 CUDA Graph 与 Stage 25 三项微优化</h2>
+        </div>
+
+        <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+          在严格保持 100% 纯 NeDO 与数值精度无损的前提下，我们将原版灵巧手折叠管线（8.42 ms/step，0.23×–0.54× 实时）系统性重构为<strong>全 GPU 零同步双 CUDA Graph 管线</strong>（2.17–2.65 ms/step，1.84×–2.88× 超实时）：
+        </p>
+
+        <!-- Pipeline SVG -->
+        <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 overflow-x-auto">
+          <svg viewBox="0 0 860 170" class="w-full min-w-[640px] h-auto" role="img" aria-label="Dual CUDA Graph Pipeline">
+            <!-- Step 1 -->
+            <rect x="10" y="34" width="154" height="98" rx="10" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.5"/>
+            <text x="87" y="56" fill="var(--chart-1)" font-size="12" font-weight="700" text-anchor="middle">1. GPU 运动学与力控</text>
+            <text x="87" y="76" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">GPUXHandFK 蒙皮</text>
+            <text x="87" y="94" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">误差 2.98e-8 m</text>
+            <text x="87" y="114" fill="var(--success)" font-size="12" font-weight="600" text-anchor="middle">1.56ms → &lt;0.03ms</text>
+
+            <line x1="164" y1="83" x2="188" y2="83" stroke="var(--muted-foreground)" stroke-width="1.8"/>
+            <polygon points="193,83 185,78 185,88" fill="var(--muted-foreground)"/>
+
+            <!-- Step 2 -->
+            <rect x="195" y="34" width="174" height="98" rx="10" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.5"/>
+            <text x="282" y="56" fill="var(--chart-2)" font-size="12" font-weight="700" text-anchor="middle">2. 并发 Refit &amp; 7 槽 Top-K</text>
+            <text x="282" y="76" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">8 CUDA Streams 并发 Refit</text>
+            <text x="282" y="94" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">直写持久化 _body_planes</text>
+            <text x="282" y="114" fill="var(--success)" font-size="12" font-weight="600" text-anchor="middle">省 6 次大拷贝 + 36% 带宽</text>
+
+            <line x1="369" y1="83" x2="393" y2="83" stroke="var(--muted-foreground)" stroke-width="1.8"/>
+            <polygon points="398,83 390,78 390,88" fill="var(--muted-foreground)"/>
+
+            <!-- Step 3: Dual CUDA Graph Branch -->
+            <rect x="400" y="12" width="276" height="68" rx="10" fill="var(--content)" stroke="var(--primary)" stroke-width="1.6"/>
+            <text x="538" y="32" fill="var(--primary)" font-size="12" font-weight="700" text-anchor="middle">Graph A：接触态高迭代（16 it）</text>
+            <text x="538" y="50" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">P2 夹持腔快照 + reuse_spheres=True</text>
+            <text x="538" y="66" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">重查 refresh=8 + Triton Fused GNN + DAT</text>
+
+            <rect x="400" y="90" width="276" height="68" rx="10" fill="var(--content)" stroke="var(--success)" stroke-width="1.6"/>
+            <text x="538" y="110" fill="var(--success)" font-size="12" font-weight="700" text-anchor="middle">Graph B：远离态低迭代 low_mode（8 it）</text>
+            <text x="538" y="128" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">静态零分支跳过 P2 快照与重查（~35% 步数）</text>
+            <text x="538" y="144" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">直走原版轻量 cloth_vt/ee_gradient + DAT</text>
+
+            <line x1="676" y1="46" x2="704" y2="76" stroke="var(--muted-foreground)" stroke-width="1.6"/>
+            <line x1="676" y1="124" x2="704" y2="90" stroke="var(--muted-foreground)" stroke-width="1.6"/>
+            <polygon points="709,83 700,79 701,88" fill="var(--muted-foreground)"/>
+
+            <!-- Step 4 -->
+            <rect x="711" y="34" width="139" height="98" rx="10" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.5"/>
+            <text x="780" y="56" fill="var(--chart-4)" font-size="12" font-weight="700" text-anchor="middle">4. 零同步闭环回传</text>
+            <text x="780" y="76" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">GPU 4 通道 Fn 统计</text>
+            <text x="780" y="94" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">更新 P0 pinch_act</text>
+            <text x="780" y="114" fill="var(--success)" font-size="12" font-weight="600" text-anchor="middle">0 次 H2D/D2H 同步</text>
+          </svg>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5 space-y-1.5">
+            <div class="font-semibold text-[var(--primary)]">微优化 ① 包围球复用</div>
+            <p class="text-[var(--muted-foreground)] leading-relaxed">
+              <span class="code-chip">contact_aware_nedo.py</span> 在 <span class="code-chip">_snapshot_lagged</span> 已完成面/边包围球构建后，置 <span class="code-chip">reuse_spheres=True</span> 直接喂给同迭代的 <span class="code-chip">_compute_gradient</span>，消除每步 2 次冗余 <span class="code-chip">build_primitive_spheres</span> 核启动。
+            </p>
+          </div>
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5 space-y-1.5">
+            <div class="font-semibold text-[var(--success)]">微优化 ② low_mode 零分支轻路径</div>
+            <p class="text-[var(--muted-foreground)] leading-relaxed">
+              远离布料阶段（约占全流程 35% 步数）由独立捕获的 <span class="code-chip">_iter_graph_low</span> 执行，完全跳过 P2 夹持腔标记、滞后载荷快照与接触重查，直走原版轻量 <span class="code-chip">cloth_vt/ee_gradient</span>，静态零分支。
+            </p>
+          </div>
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5 space-y-1.5">
+            <div class="font-semibold text-[var(--chart-4)]">微优化 ③ 11 槽 → 7 槽精简</div>
+            <p class="text-[var(--muted-foreground)] leading-relaxed">
+              依据单指节几何互斥性将 <span class="code-chip">group_slots</span> 从 11 槽 <span class="code-chip">[1,2,3,2,3]</span> 精简至 <strong>7 槽 <span class="code-chip">[1,1,2,1,2]</span></strong>，减少 <span class="code-chip">vertex_gradient</span> <strong>36%</strong> 碰撞槽显存带宽，回归验收零退化。
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 7: QUANTITATIVE BENCHMARKS -->
+      <section id="sec-bench" class="rounded-2xl bg-[var(--card)] border border-[var(--border)] p-5 sm:p-6 space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] pb-3.5">
+          <div>
+            <div class="text-xs font-mono text-[var(--primary)]">SECTION 07 · VERIFIED BENCHMARKS</div>
+            <h2 class="text-xl font-bold text-[var(--foreground)] mt-0.5">全量量化实验与基准对比看板</h2>
+          </div>
+          <div class="flex flex-wrap gap-1.5 text-xs" id="bench-tabs">
+            <button data-tab="garments" class="tab-btn active px-3 py-1.5 rounded-lg border border-[var(--border)]">10/10 全品类回归</button>
+            <button data-tab="layers" class="tab-btn px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)]">2–20 层极限压测</button>
+            <button data-tab="siggraph" class="tab-btn px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)]">SIGGRAPH 刚柔 &amp; 帕累托</button>
+          </div>
+        </div>
+
+        <!-- TAB A: 10/10 Multi-Garment Regression -->
+        <div id="tab-garments" class="space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
+            <span>统一 Stage 25 冠军档（<span class="code-chip">200Hz · 双 Graph 16/8it · 7 槽 Top-K · P0/P1/P2 · 零单衣调参</span>）· 全部 <strong>10/10 PASS</strong> · <strong>RelFn = 0.0 N</strong> · <strong>EndShatter = 0</strong></span>
+            <span class="font-mono text-[var(--success)] font-semibold">平均面积压缩：68.6%</span>
+          </div>
+
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                  <th class="py-2 px-2.5">资产 ID</th>
+                  <th class="py-2 px-2.5">品类（顶点数）</th>
+                  <th class="py-2 px-2.5">面积压缩（可视化）</th>
+                  <th class="py-2 px-2.5 text-right">速度 (sim-fps)</th>
+                  <th class="py-2 px-2.5 text-right">释放尾力 RelFn</th>
+                  <th class="py-2 px-2.5 text-right">视觉穿透 VisPen</th>
+                  <th class="py-2 px-2.5 text-center">状态</th>
+                </tr>
+              </thead>
+              <tbody id="garment-tbody" class="divide-y divide-[var(--border)] font-mono"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- TAB B: 2-20 Layers Stress Test -->
+        <div id="tab-layers" class="hidden space-y-4">
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            使用与 Stage 25 完全一致的纯 NeDO 物理内核（零顶点绑定，仅真实层间自碰撞与库仑摩擦），对 <math><mi>N</mi><mo>∈</mo><mo>[</mo><mn>2</mn><mo>,</mo><mn>20</mn><mo>]</mo></math> 层独立 36×22 cm 标准布片（22.2 g/片）执行「自由边切入 → 拎起 → 水平搬运 25 cm → 悬停 0.5 s → 释放撤手」（<span class="code-chip">bench_max_layers_pinch.py</span>）：
+          </p>
+
+          <!-- SVG Chart for Max Layers -->
+          <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-4 overflow-x-auto">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-3 text-xs">
+              <span class="font-semibold text-[var(--foreground)]">输入叠放层数 N vs 稳定悬停拎起层数（全测程 RelFn = 0.0 N，0 爆点）</span>
+              <div class="flex items-center gap-4">
+                <span class="flex items-center gap-1.5"><span class="w-3 h-0.5 bg-[var(--muted-foreground)] inline-block"></span>理想 100% (y=x)</span>
+                <span class="flex items-center gap-1.5"><span class="w-3 h-2.5 rounded-sm bg-[var(--chart-2)] inline-block"></span>标准冠军档 65N (满层 12)</span>
+                <span class="flex items-center gap-1.5"><span class="w-3 h-2.5 rounded-sm bg-[var(--primary)] inline-block"></span>高夹力档 95N (满层 14 · 极限 17)</span>
+              </div>
+            </div>
+            <svg id="layers-svg" viewBox="0 0 820 255" class="w-full min-w-[600px] h-auto"></svg>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5">
+              <div class="text-[var(--muted-foreground)]">标准冠军档（65 N / 195 N）</div>
+              <div class="text-lg font-bold text-[var(--chart-2)] mt-1">12 / 12 满层稳定</div>
+              <div class="text-[var(--muted-foreground)] mt-1">静置厚 2.8 cm · 39.3 sim-fps · 1v/2.31mm · RelFn 0.0 N</div>
+            </div>
+            <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5">
+              <div class="text-[var(--muted-foreground)]">高夹力档（95 N / 285 N）</div>
+              <div class="text-lg font-bold text-[var(--primary)] mt-1">14 / 14 满层稳定</div>
+              <div class="text-[var(--muted-foreground)] mt-1">静置厚 3.2 cm · 35.2 sim-fps · 2v/1.19mm · RelFn 0.0 N</div>
+            </div>
+            <div class="rounded-xl bg-[var(--background)] border border-[var(--border)] p-3.5">
+              <div class="text-[var(--muted-foreground)]">单把几何容积极限（18 / 20 层）</div>
+              <div class="text-lg font-bold text-[var(--success)] mt-1">最高拎起 17 层</div>
+              <div class="text-[var(--muted-foreground)] mt-1">触及 XHand 夹口与 R_jaw=3.2cm 物理边界 · 27–29 sim-fps</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB C: SIGGRAPH Rigid-Soft & Speedup Pareto -->
+        <div id="tab-siggraph" class="hidden space-y-5">
+          <div class="space-y-2">
+            <div class="text-xs font-semibold text-[var(--foreground)]">A. SIGGRAPH 极端刚柔耦合压测（升级前原版 vs V-Cycle + AVBD + GPU 刚体互碰）</div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                    <th class="py-2 px-2.5">压测场景</th>
+                    <th class="py-2 px-2.5">规模</th>
+                    <th class="py-2 px-2.5 text-right">刚柔穿透（前 → 后）</th>
+                    <th class="py-2 px-2.5 text-right">刚体互穿（前 → 后）</th>
+                    <th class="py-2 px-2.5 text-right">终态速度 (FPS)</th>
+                    <th class="py-2 px-2.5 text-right">翻转 / 备注</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-[var(--border)] font-mono">
+                  <tr class="hover:bg-[var(--content)]">
+                    <td class="py-2.5 px-2.5 font-sans font-semibold text-[var(--foreground)]">hydraulic_press</td>
+                    <td class="py-2.5 px-2.5 text-[var(--muted-foreground)]">4 Bunny (6kV/20.6kT) + 2 钢球</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--success)]">→ 0.00 mm</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--success)]">26.6 → 0.2 mm</td>
+                    <td class="py-2.5 px-2.5 text-right">280.8</td>
+                    <td class="py-2.5 px-2.5 text-right font-sans text-[var(--muted-foreground)]">70% 极限压实零穿底</td>
+                  </tr>
+                  <tr class="hover:bg-[var(--content)]">
+                    <td class="py-2.5 px-2.5 font-sans font-semibold text-[var(--foreground)]">roller_wringer</td>
+                    <td class="py-2.5 px-2.5 text-[var(--muted-foreground)]">3 Bunny (4.5kV/15.5kT) 双滚筒</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--success)]">→ 0.00 mm</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--muted-foreground)]">N/A</td>
+                    <td class="py-2.5 px-2.5 text-right">303.9</td>
+                    <td class="py-2.5 px-2.5 text-right font-sans text-[var(--muted-foreground)]">55% 窄缝连续大剪切</td>
+                  </tr>
+                  <tr class="hover:bg-[var(--content)]">
+                    <td class="py-2.5 px-2.5 font-sans font-semibold text-[var(--foreground)]">hopper_avalanche</td>
+                    <td class="py-2.5 px-2.5 text-[var(--muted-foreground)]">24 体混合 (12 软 + 12 刚)</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--success)]">19.03 → 3.43 mm (p99=0)</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--success)]">39.6 → 0.8 mm</td>
+                    <td class="py-2.5 px-2.5 text-right">225.8</td>
+                    <td class="py-2.5 px-2.5 text-right font-sans text-[var(--muted-foreground)]">零穿底跌落</td>
+                  </tr>
+                  <tr class="hover:bg-[var(--content)]">
+                    <td class="py-2.5 px-2.5 font-sans font-semibold text-[var(--foreground)]">cannonball_impact</td>
+                    <td class="py-2.5 px-2.5 text-[var(--muted-foreground)]">9 m/s 炮弹轰击 12 软体塔</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--success)]">9.97 → 1.68 mm (p99=0)</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--muted-foreground)]">N/A</td>
+                    <td class="py-2.5 px-2.5 text-right">343.1</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--success)]">翻转 0.00%</td>
+                  </tr>
+                  <tr class="hover:bg-[var(--content)] bg-[var(--content)]">
+                    <td class="py-2.5 px-2.5 font-sans font-semibold text-[var(--primary)]">100:1 AVBD Showcase</td>
+                    <td class="py-2.5 px-2.5 text-[var(--muted-foreground)]">4 Bunny + 10 钢球块 + 20kg 液压</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--success)]">0.22 mm</td>
+                    <td class="py-2.5 px-2.5 text-right text-[var(--success)]">0.03 mm</td>
+                    <td class="py-2.5 px-2.5 text-right font-bold">177.7</td>
+                    <td class="py-2.5 px-2.5 text-right font-sans text-[var(--success)]">完整回弹零穿底</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="space-y-2">
+            <div class="text-xs font-semibold text-[var(--foreground)]">B. 灵巧手纯 NeDO 叠衣超实时帕累托演进（<span class="code-chip">TNLC_042</span> 9,540V，全部 EndShatter=0, FinalFn=0.00N）</div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                    <th class="py-2 px-2.5">档位配置</th>
+                    <th class="py-2 px-2.5 text-right">单步耗时</th>
+                    <th class="py-2 px-2.5 text-right">StepFPS</th>
+                    <th class="py-2 px-2.5 text-right">实时倍率 (sim-fps)</th>
+                    <th class="py-2 px-2.5 text-right">终态高度</th>
+                    <th class="py-2 px-2.5 text-right">VisPen</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-[var(--border)] font-mono">
+                  <tr class="hover:bg-[var(--content)]">
+                    <td class="py-2 px-2.5">base_300hz_30it (CPU FK + 27-BVH)</td>
+                    <td class="py-2 px-2.5 text-right">8.42 ms</td>
+                    <td class="py-2 px-2.5 text-right">118.8</td>
+                    <td class="py-2 px-2.5 text-right text-[var(--muted-foreground)]">0.40× (12.0)</td>
+                    <td class="py-2 px-2.5 text-right">9.5 cm</td>
+                    <td class="py-2 px-2.5 text-right">2v / 2.78mm</td>
+                  </tr>
+                  <tr class="hover:bg-[var(--content)]">
+                    <td class="py-2 px-2.5">v_240hz_20_8_ccd (双 Graph + CCD)</td>
+                    <td class="py-2 px-2.5 text-right">3.05 ms</td>
+                    <td class="py-2 px-2.5 text-right">327.7</td>
+                    <td class="py-2 px-2.5 text-right text-[var(--chart-2)]">1.37× (41.0)</td>
+                    <td class="py-2 px-2.5 text-right">7.9 cm</td>
+                    <td class="py-2 px-2.5 text-right">2v / 1.69mm</td>
+                  </tr>
+                  <tr class="hover:bg-[var(--content)] bg-[var(--content)]">
+                    <td class="py-2 px-2.5 font-semibold text-[var(--primary)]">modeA_fastgpu_200hz_16_8 (冠军档)</td>
+                    <td class="py-2 px-2.5 text-right font-bold">2.60 ms</td>
+                    <td class="py-2 px-2.5 text-right font-bold">384.2</td>
+                    <td class="py-2 px-2.5 text-right font-bold text-[var(--success)]">1.92× (57.6)</td>
+                    <td class="py-2 px-2.5 text-right">9.0 cm</td>
+                    <td class="py-2 px-2.5 text-right text-[var(--success)]">1v / 2.14mm</td>
+                  </tr>
+                  <tr class="hover:bg-[var(--content)]">
+                    <td class="py-2 px-2.5">opt_160hz_14_6 (极限超实时档)</td>
+                    <td class="py-2 px-2.5 text-right">2.17 ms</td>
+                    <td class="py-2 px-2.5 text-right">461.1</td>
+                    <td class="py-2 px-2.5 text-right text-[var(--success)]">2.88× (86.5)</td>
+                    <td class="py-2 px-2.5 text-right">8.7 cm</td>
+                    <td class="py-2 px-2.5 text-right">4v / 3.42mm</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Footer -->
+      <footer class="text-xs text-[var(--muted-foreground)] flex flex-wrap items-center justify-between gap-2 pb-6 px-1">
+        <span>数据全部溯源至 <span class="code-chip">nedo-rigid-elastic/notes.md</span>（Stage 1–25）与 <span class="code-chip">nedo-github</span> 源码实现。</span>
+        <span>Baseline Paper: Zhou et al., <em>Neural Deformable Optimizer</em> (2026)</span>
+      </footer>
+
+    </main>
+  </div>
+
+  <script>
+    // 1. Delta Table Filter
+    const filterWrap = document.getElementById('delta-filters');
+    const deltaRows = document.querySelectorAll('#delta-table tbody tr');
+    filterWrap.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-cat]');
+      if (!btn) return;
+      const cat = btn.dataset.cat;
+      filterWrap.querySelectorAll('button').forEach(b => {
+        const isActive = b === btn;
+        b.classList.toggle('active', isActive);
+        if (!isActive) b.classList.add('bg-[var(--background)]');
+        else b.classList.remove('bg-[var(--background)]');
+      });
+      deltaRows.forEach(tr => {
+        tr.style.display = (cat === 'all' || tr.dataset.cat === cat) ? '' : 'none';
+      });
+    });
+
+    // 2. Interactive Physics Formula Lab
+    const slMu = document.getElementById('sl-mu');
+    const slTheta = document.getElementById('sl-theta');
+    const slKratio = document.getElementById('sl-kratio');
+    const slFlimit = document.getElementById('sl-flimit');
+
+    function updateLab() {
+      const mu = parseFloat(slMu.value);
+      const deg = parseFloat(slTheta.value);
+      const rad = deg * Math.PI / 180.0;
+      const kr = parseFloat(slKratio.value);
+      const flim = parseFloat(slFlimit.value);
+
+      const kb = 900.0;
+      const kc = kb * kr;
+      // 4-layer series contact spring chain: 2*kb + 3*kc
+      const kSeries = 1.0 / (2.0 / kb + 3.0 / kc);
+      // Pressure transfer efficiency relative to matched kb=kc
+      const kSeriesMatched = 1.0 / (5.0 / kb);
+      const transferEff = kSeries / kSeriesMatched;
+
+      const capstan = Math.exp(mu * rad);
+      const fPinch = 0.90 * flim;
+      const fHold = mu * fPinch * transferEff * capstan;
+
+      // Baseline reference: mu=0.60, deg=0, kr=0.333, flim=65
+      const kBase = 1.0 / (2.0 / kb + 3.0 / 300.0);
+      const fHoldBase = 0.60 * (0.90 * 65.0) * (kBase / kSeriesMatched) * 1.0;
+      const relGain = fHold / fHoldBase;
+
+      // Empirical calibrated max full-layer lift (12 layers @ 65N matched, 14 layers @ 95N matched, capped at 17 by 3.2cm jaw cavity)
+      const estLayers = Math.min(17, Math.max(1, Math.round(12.0 * Math.pow(fHold / 120.7, 0.42))));
+
+      document.getElementById('val-mu').textContent = mu.toFixed(2);
+      document.getElementById('val-theta').textContent = `${deg.toFixed(0)}°`;
+      document.getElementById('val-kratio').textContent = `${kr.toFixed(2)} (${Math.round(kc)}/900)`;
+      document.getElementById('val-flimit').textContent = `${flim.toFixed(0)} N`;
+
+      document.getElementById('out-capstan').textContent = `${capstan.toFixed(2)}×`;
+      document.getElementById('out-keff').textContent = `${Math.round(kSeries)} N/m`;
+      document.getElementById('out-fhold').textContent = `${fHold.toFixed(1)} N`;
+      document.getElementById('out-layers').textContent = estLayers >= 17 ? '17 层 (几何上限)' : `~${estLayers} 层`;
+      document.getElementById('out-gain-txt').textContent = `${relGain.toFixed(2)}× 基准`;
+      document.getElementById('out-gain-bar').style.width = `${Math.min(100, Math.max(6, (relGain / 6.0) * 100)).toFixed(1)}%`;
+    }
+
+    [slMu, slTheta, slKratio, slFlimit].forEach(el => el.addEventListener('input', updateLab));
+    document.getElementById('lab-reset').addEventListener('click', () => {
+      slMu.value = 1.20;
+      slTheta.value = 26;
+      slKratio.value = 1.00;
+      slFlimit.value = 65;
+      updateLab();
+    });
+    updateLab();
+
+    // 3. Populate 10/10 Garment Benchmark Table (Stage 25 3-micro-opt exact benchmark_results.json)
+    const garments = [
+      { id: '01_crew_tnlc042', cat: '圆领长袖卫衣 (9,540V)', comp: 70.1, fps: '45.4', rel: '0.0 N', pen: '7v / 8.85mm' },
+      { id: '02_collar_tclc002', cat: '长袖翻领上衣 (9,457V)', comp: 72.3, fps: '47.0', rel: '0.0 N', pen: '7v / 5.01mm' },
+      { id: '03_hoodie_thlc009', cat: '连帽长袖卫衣 (9,980V)', comp: 71.8, fps: '44.8', rel: '0.0 N', pen: '7v / 9.37mm' },
+      { id: '04_tshirt_tnsc043', cat: '短袖 T 恤 (7,499V)', comp: 66.7, fps: '38.2', rel: '0.0 N', pen: '6v / 5.87mm' },
+      { id: '05_jacket_tclo006', cat: '前开拉链外套 (8,971V)', comp: 70.4, fps: '35.6', rel: '0.0 N', pen: '7v / 8.18mm' },
+      { id: '06_vest_tcnc029', cat: '无袖背心 (6,297V)', comp: 61.2, fps: '44.5', rel: '0.0 N', pen: '1v / 1.41mm' },
+      { id: '07_trousers_pl001', cat: '宽松横向长裤 4层 (7,935V)', comp: 67.3, fps: '35.0', rel: '0.0 N', pen: '2v / 1.19mm', hi: true },
+      { id: '08_trousers_pl003', cat: '修身横向长裤 4层 (6,922V)', comp: 64.6, fps: '38.5', rel: '0.0 N', pen: '1v / 1.11mm', hi: true },
+      { id: '09_dress_dlls008', cat: '长袖长连衣裙 (8,060V)', comp: 64.5, fps: '22.4', rel: '0.0 N', pen: '7v / 6.87mm' },
+      { id: '10_dress_dsls015', cat: '长袖中长连衣裙 (7,439V)', comp: 77.0, fps: '38.0', rel: '0.0 N', pen: '7v / 6.95mm' },
+    ];
+    const gTbody = document.getElementById('garment-tbody');
+    garments.forEach(g => {
+      const tr = document.createElement('tr');
+      tr.className = `hover:bg-[var(--content)] ${g.hi ? 'bg-[var(--content)]' : ''}`;
+      tr.innerHTML = `
+        <td class="py-2.5 px-2.5 font-semibold ${g.hi ? 'text-[var(--primary)]' : 'text-[var(--foreground)]'}">${g.id}</td>
+        <td class="py-2.5 px-2.5 font-sans text-[var(--muted-foreground)]">${g.cat}</td>
+        <td class="py-2.5 px-2.5">
+          <div class="flex items-center gap-2">
+            <div class="w-28 h-2 rounded-full bg-[var(--background)] border border-[var(--border)] overflow-hidden">
+              <div class="h-full rounded-full bg-[var(--primary)]" style="width:${g.comp}%"></div>
+            </div>
+            <span class="tabular-nums text-[var(--foreground)]">-${g.comp.toFixed(1)}%</span>
+          </div>
+        </td>
+        <td class="py-2.5 px-2.5 text-right tabular-nums text-[var(--foreground)]">${g.fps}</td>
+        <td class="py-2.5 px-2.5 text-right tabular-nums text-[var(--success)] font-semibold">${g.rel}</td>
+        <td class="py-2.5 px-2.5 text-right tabular-nums ${g.pen.startsWith('0v') ? 'text-[var(--success)] font-semibold' : 'text-[var(--muted-foreground)]'}">${g.pen}</td>
+        <td class="py-2.5 px-2.5 text-center"><span class="px-2 py-0.5 rounded-full text-[var(--success)] bg-[var(--background)] border border-[var(--success)]">PASS</span></td>
+      `;
+      gTbody.appendChild(tr);
+    });
+
+    // 4. Render Max-Layers SVG Bar Chart (real bench_max_layers_pinch.py data)
+    function renderLayersChart() {
+      const svg = document.getElementById('layers-svg');
+      const data = [
+        { n: 2,  s65: 2,  s95: null },
+        { n: 4,  s65: 4,  s95: null },
+        { n: 6,  s65: 6,  s95: null },
+        { n: 8,  s65: 8,  s95: null },
+        { n: 10, s65: 10, s95: null },
+        { n: 12, s65: 12, s95: null },
+        { n: 13, s65: 12, s95: null },
+        { n: 14, s65: 13, s95: 14 },
+        { n: 16, s65: 13, s95: null },
+        { n: 18, s65: null, s95: 17 },
+        { n: 20, s65: null, s95: 17 },
+      ];
+      const W = 820, H = 255;
+      const padL = 52, padR = 24, padT = 22, padB = 38;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const maxY = 20;
+      const yOf = v => padT + plotH - (v / maxY) * plotH;
+
+      let out = '';
+      // Grid lines
+      [0, 4, 8, 12, 16, 20].forEach(v => {
+        const y = yOf(v);
+        out += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-width="1" stroke-dasharray="${v === 0 ? '' : '3 3'}"/>`;
+        out += `<text x="${padL - 8}" y="${y + 4}" fill="var(--muted-foreground)" font-size="12" text-anchor="end">${v}</text>`;
+      });
+
+      // Geometric jaw cap line at 17 layers
+      const y17 = yOf(17);
+      out += `<line x1="${padL}" y1="${y17}" x2="${W - padR}" y2="${y17}" stroke="var(--warning)" stroke-width="1.3" stroke-dasharray="5 3"/>`;
+      out += `<text x="${W - padR - 4}" y="${y17 - 5}" fill="var(--warning)" font-size="12" text-anchor="end">几何夹口上限: 17 层 (R_jaw=3.2cm)</text>`;
+
+      const step = plotW / data.length;
+      let idealPts = [];
+
+      data.forEach((d, idx) => {
+        const cx = padL + step * (idx + 0.5);
+        idealPts.push(`${cx.toFixed(1)},${yOf(d.n).toFixed(1)}`);
+
+        const bw = 20;
+        const both = d.s65 !== null && d.s95 !== null;
+        if (d.s65 !== null) {
+          const y = yOf(d.s65);
+          const h = yOf(0) - y;
+          const x65 = both ? cx - bw - 1 : cx - bw / 2;
+          out += `<rect x="${x65.toFixed(1)}" y="${y.toFixed(1)}" width="${bw}" height="${h.toFixed(1)}" rx="3" fill="var(--chart-2)" fill-opacity="0.88"/>`;
+          out += `<text x="${(x65 + bw / 2).toFixed(1)}" y="${(y - 4).toFixed(1)}" fill="var(--chart-2)" font-size="12" font-weight="600" text-anchor="middle">${d.s65}</text>`;
+        }
+        if (d.s95 !== null) {
+          const y = yOf(d.s95);
+          const h = yOf(0) - y;
+          const x95 = both ? cx + 1 : cx - bw / 2;
+          out += `<rect x="${x95.toFixed(1)}" y="${y.toFixed(1)}" width="${bw}" height="${h.toFixed(1)}" rx="3" fill="var(--primary)" fill-opacity="0.92"/>`;
+          out += `<text x="${(x95 + bw / 2).toFixed(1)}" y="${(y - 4).toFixed(1)}" fill="var(--primary)" font-size="12" font-weight="700" text-anchor="middle">${d.s95}</text>`;
+        }
+        out += `<text x="${cx.toFixed(1)}" y="${H - 14}" fill="var(--muted-foreground)" font-size="12" text-anchor="middle">${d.n}L</text>`;
+      });
+
+      // Ideal y=x reference polyline
+      out += `<polyline points="${idealPts.join(' ')}" fill="none" stroke="var(--muted-foreground)" stroke-width="1.6" stroke-dasharray="4 3"/>`;
+      out += `<text x="14" y="${padT + plotH / 2}" fill="var(--muted-foreground)" font-size="12" text-anchor="middle" transform="rotate(-90 14 ${padT + plotH / 2})">稳定拎起层数</text>`;
+      svg.innerHTML = out;
+    }
+    renderLayersChart();
+
+    // 5. Benchmark Tabs Switching
+    const benchTabs = document.getElementById('bench-tabs');
+    benchTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-tab]');
+      if (!btn) return;
+      const target = btn.dataset.tab;
+      benchTabs.querySelectorAll('button').forEach(b => {
+        const isActive = b === btn;
+        b.classList.toggle('active', isActive);
+        if (!isActive) b.classList.add('bg-[var(--background)]');
+        else b.classList.remove('bg-[var(--background)]');
+      });
+      ['garments', 'layers', 'siggraph'].forEach(t => {
+        document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== target);
+      });
+    });
+
+    // 6. Scroll-Spy for Desktop Sidebar TOC
+    const sections = Array.from(document.querySelectorAll('main > section[id]'));
+    const tocLinks = Array.from(document.querySelectorAll('#toc-nav a'));
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          const id = entry.target.id;
+          tocLinks.forEach(a => a.classList.toggle('active', a.getAttribute('href') === `#${id}`));
+        }
+      });
+    }, { rootMargin: '-18% 0px -70% 0px', threshold: 0.01 });
+    sections.forEach(s => observer.observe(s));
+  </script>
+</body>
+</html>

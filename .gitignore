@@ -1,0 +1,21 @@
+# Python / Virtualenv
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Simulation & Rendering Outputs
+outputs/
+*.mp4
+*.usda
+*.npz
+!nedo-rigid-elastic/assets/bunny_tet.npz
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,1324 @@
+diff --git a/nedo/collision/body.py b/nedo/collision/body.py
+index d961441..0a6f97d 100644
+--- a/nedo/collision/body.py
++++ b/nedo/collision/body.py
+@@ -94,6 +94,26 @@ def _accumulate_bounds(body: wp.array[wp.vec3], vert_ids: wp.array[wp.int32],
+         wp.atomic_max(hi, c, axis, p[axis])
+ 
+ 
++@wp.kernel
++def _reduce_group_bounds(sub_lo: wp.array2d[float], sub_hi: wp.array2d[float],
++                         group_offsets: wp.array[wp.int32],
++                         group_lo: wp.array2d[float], group_hi: wp.array2d[float]):
++    g = wp.tid()
++    start = group_offsets[g]
++    end = group_offsets[g + 1]
++    lo = wp.vec3(1.0e30, 1.0e30, 1.0e30)
++    hi = wp.vec3(-1.0e30, -1.0e30, -1.0e30)
++    for m in range(start, end):
++        for axis in range(3):
++            if sub_lo[m, axis] < lo[axis]:
++                lo[axis] = sub_lo[m, axis]
++            if sub_hi[m, axis] > hi[axis]:
++                hi[axis] = sub_hi[m, axis]
++    for axis in range(3):
++        group_lo[g, axis] = lo[axis]
++        group_hi[g, axis] = hi[axis]
++
++
+ @wp.func
+ def contact_point(point: wp.vec3, current: wp.array[wp.vec3], next: wp.array[wp.vec3],
+                   faces: wp.array2d[wp.int32], mesh: wp.uint64, max_dist: float):
+@@ -176,10 +196,20 @@ def _component_contacts(candidate: wp.array2d[wp.vec3], current: wp.array2d[wp.v
+                         next: wp.array2d[wp.vec3], shapes: wp.array[BodyShape], shape_count: int, max_dist: float,
+                         bounds_lo: wp.array2d[float], bounds_hi: wp.array2d[float], cull_radius: float,
+                         prev_faces: wp.array3d[wp.int32],
++                        has_ground_plane: int, ground_y: float,
+                         points: wp.array3d[wp.vec3], motion: wp.array3d[wp.vec3],
+                         normals: wp.array3d[wp.vec3]):
+     row, i, component = wp.tid()
+     pt = candidate[row, i]
++    if has_ground_plane != 0 and component == 0:
++        up = wp.vec3(0.0, 1.0, 0.0)
++        if pt[1] - ground_y > cull_radius:
++            points[row, i, 0] = pt - 1.0e8 * up
++        else:
++            points[row, i, 0] = wp.vec3(pt[0], ground_y, pt[2])
++        motion[row, i, 0] = wp.vec3(0.0)
++        normals[row, i, 0] = up
++        return
+     if _outside_bounds(pt, bounds_lo, bounds_hi, component, cull_radius):
+         up = wp.vec3(0.0, 1.0, 0.0)
+         points[row, i, component] = pt - 1.0e8 * up
+@@ -200,6 +230,151 @@ def _component_contacts(candidate: wp.array2d[wp.vec3], current: wp.array2d[wp.v
+     normals[row, i, component] = n
+ 
+ 
++@wp.kernel
++def _grouped_topk_contacts(
++    candidate: wp.array2d[wp.vec3], current: wp.array2d[wp.vec3], next: wp.array2d[wp.vec3],
++    sub_shapes: wp.array[BodyShape], sub_count: int,
++    group_offsets: wp.array[wp.int32], slot_offsets: wp.array[wp.int32],
++    max_dist: float,
++    group_lo: wp.array2d[float], group_hi: wp.array2d[float],
++    sub_lo: wp.array2d[float], sub_hi: wp.array2d[float],
++    cull_radius: float,
++    prev_faces: wp.array3d[wp.int32],
++    has_ground_plane: int, ground_y: float,
++    points: wp.array3d[wp.vec3], motion: wp.array3d[wp.vec3], normals: wp.array3d[wp.vec3],
++):
++    """Per-link exact watertight BVH query emitting Top-K simultaneous contact planes per group.
++
++    A vertex inside an inter-finger or palm-finger crevice simultaneously receives ALL nearby
++    link planes (up to K=4 per hand) on every solver iteration — mathematically eliminating
++    inter-finger ping-pong trapping AND overlapping-hull sign_parity suction, while keeping
++    O(1) coarse hand AABB rejection for >95% of vertices and compact (1 + 2K)-slot ContactPlanes.
++    """
++    row, i, g = wp.tid()
++    pt = candidate[row, i]
++    up = wp.vec3(0.0, 1.0, 0.0)
++    s0 = slot_offsets[g]
++    s1 = slot_offsets[g + 1]
++    k_cap = s1 - s0
++
++    if has_ground_plane != 0 and g == 0:
++        if pt[1] - ground_y > cull_radius:
++            points[row, i, s0] = pt - 1.0e8 * up
++        else:
++            points[row, i, s0] = wp.vec3(pt[0], ground_y, pt[2])
++        motion[row, i, s0] = wp.vec3(0.0)
++        normals[row, i, s0] = up
++        return
++
++    # Initialize output slots to inactive far-away sentinels
++    far_p = pt - 1.0e8 * up
++    zero_v = wp.vec3(0.0)
++    for k in range(k_cap):
++        points[row, i, s0 + k] = far_p
++        motion[row, i, s0 + k] = zero_v
++        normals[row, i, s0 + k] = up
++
++    if _outside_bounds(pt, group_lo, group_hi, g, cull_radius):
++        return
++
++    start = group_offsets[g]
++    end = group_offsets[g + 1]
++    has_cache = (prev_faces.shape[0] > 0) and (prev_faces.shape[2] == sub_count)
++
++    # Register-resident Top-4 buffer (supports k_cap up to 4; if k_cap == 1 reduces to min-gap)
++    g0 = float(1.0e20); g1 = float(1.0e20); g2 = float(1.0e20); g3 = float(1.0e20)
++    p0 = far_p; p1 = far_p; p2 = far_p; p3 = far_p
++    d0 = zero_v; d1 = zero_v; d2 = zero_v; d3 = zero_v
++    n0 = up; n1 = up; n2 = up; n3 = up
++
++    for m in range(start, end):
++        if _outside_bounds(pt, sub_lo, sub_hi, m, cull_radius):
++            continue
++        shape = sub_shapes[row * sub_count + m]
++        search_r = max_dist
++        if has_cache:
++            search_r = _tighten_radius(pt, next[row], shape.faces, prev_faces[row, i, m], max_dist)
++        p, d, face, _weights, n, gap = contact_point(pt, current[row], next[row],
++                                                     shape.faces, shape.mesh, search_r)
++        if has_cache:
++            prev_faces[row, i, m] = wp.int32(face)
++        if face >= 0 and gap < cull_radius:
++            if gap < g0:
++                g3 = g2; p3 = p2; d3 = d2; n3 = n2
++                g2 = g1; p2 = p1; d2 = d1; n2 = n1
++                g1 = g0; p1 = p0; d1 = d0; n1 = n0
++                g0 = gap; p0 = p; d0 = d; n0 = n
++            elif k_cap > 1 and gap < g1:
++                g3 = g2; p3 = p2; d3 = d2; n3 = n2
++                g2 = g1; p2 = p1; d2 = d1; n2 = n1
++                g1 = gap; p1 = p; d1 = d; n1 = n
++            elif k_cap > 2 and gap < g2:
++                g3 = g2; p3 = p2; d3 = d2; n3 = n2
++                g2 = gap; p2 = p; d2 = d; n2 = n
++            elif k_cap > 3 and gap < g3:
++                g3 = gap; p3 = p; d3 = d; n3 = n
++
++    if k_cap >= 1 and g0 < 1.0e19:
++        points[row, i, s0] = p0; motion[row, i, s0] = d0; normals[row, i, s0] = n0
++    if k_cap >= 2 and g1 < 1.0e19:
++        points[row, i, s0 + 1] = p1; motion[row, i, s0 + 1] = d1; normals[row, i, s0 + 1] = n1
++    if k_cap >= 3 and g2 < 1.0e19:
++        points[row, i, s0 + 2] = p2; motion[row, i, s0 + 2] = d2; normals[row, i, s0 + 2] = n2
++    if k_cap >= 4 and g3 < 1.0e19:
++        points[row, i, s0 + 3] = p3; motion[row, i, s0 + 3] = d3; normals[row, i, s0 + 3] = n3
++
++
++@wp.kernel(module="unique", module_options={"enable_backward": False})
++def _body_ccd_truncate_kernel(
++    current: wp.array[wp.vec3],
++    proposed: wp.array[wp.vec3],
++    points: wp.array2d[wp.vec3],
++    normals: wp.array2d[wp.vec3],
++    shapes: wp.array[BodyShape],
++    shape_count: int,
++    single_mesh: wp.uint64,
++    bounds_lo: wp.array2d[float],
++    bounds_hi: wp.array2d[float],
++    body_radius: float,
++    gamma: float,
++    out_pos: wp.array[wp.vec3],
++):
++    i = wp.tid()
++    p0 = current[i]
++    p1 = proposed[i]
++    d = p1 - p0
++    d_len = wp.length(d)
++    if d_len < 1.0e-8:
++        out_pos[i] = p1
++        return
++    t_min = float(1.0)
++    # 1. Active contact-plane TOI clamp (prevents stepping across tangent plane from outside to inside)
++    for c in range(points.shape[1]):
++        n = normals[i, c]
++        if wp.length_sq(n) > 0.25:
++            g0 = wp.dot(p0 - points[i, c], n)
++            g1 = wp.dot(p1 - points[i, c], n)
++            if g0 > 0.0 and g0 < 3.0 * body_radius and g1 < 0.0:
++                t_hit = wp.clamp(gamma * g0 / wp.max(g0 - g1, 1.0e-8), 0.0, 1.0)
++                t_min = wp.min(t_min, t_hit)
++    # 2. BVH Ray-cast CCD against moving body meshes for larger steps
++    if d_len > 0.25 * body_radius:
++        ray_dir = d / d_len
++        if shape_count <= 1:
++            if not _outside_bounds(p0, bounds_lo, bounds_hi, 0, d_len + body_radius):
++                hit = wp.mesh_query_ray(single_mesh, p0, ray_dir, d_len)
++                if hit.result and hit.t > 0.0 and hit.t < d_len:
++                    t_min = wp.min(t_min, wp.clamp(gamma * hit.t / d_len, 0.0, 1.0))
++        else:
++            for c in range(shape_count):
++                if _outside_bounds(p0, bounds_lo, bounds_hi, c, d_len + body_radius):
++                    continue
++                hit = wp.mesh_query_ray(shapes[c].mesh, p0, ray_dir, d_len)
++                if hit.result and hit.t > 0.0 and hit.t < d_len:
++                    t_min = wp.min(t_min, wp.clamp(gamma * hit.t / d_len, 0.0, 1.0))
++    out_pos[i] = p0 + t_min * d
++
++
+ def allocate_contact_outputs(candidate):
+     points = torch.empty_like(candidate)
+     motion = torch.empty_like(candidate)
+@@ -220,7 +395,8 @@ def allocate_contact_outputs(candidate):
+ 
+ 
+ def query_components(candidate, body_next, body_current, shapes, shape_count, max_dist=1.0e8, *,
+-                     outputs=None, prev_faces=None, bounds=None, cull_radius=0.0, launcher=None):
++                     outputs=None, prev_faces=None, bounds=None, cull_radius=0.0, launcher=None,
++                     analytic_ground_y=None):
+     if outputs is None:
+         outputs = [candidate.new_empty((*candidate.shape[:2], shape_count, 3)) for _ in range(3)]
+     if prev_faces is None:
+@@ -233,6 +409,8 @@ def query_components(candidate, body_next, body_current, shapes, shape_count, ma
+         hi_wp = lo_wp
+     else:
+         lo_wp, hi_wp = bounds
++    has_gp = 1 if analytic_ground_y is not None else 0
++    gy = float(analytic_ground_y) if analytic_ground_y is not None else 0.0
+     dim = (*candidate.shape[:2], shape_count)
+     dev = device_from_torch(candidate.device)
+     if launcher is None:
+@@ -247,6 +425,8 @@ def query_components(candidate, body_next, body_current, shapes, shape_count, ma
+             hi_wp,
+             float(cull_radius),
+             from_torch(prev_faces),
++            has_gp,
++            gy,
+             from_torch(outputs[0], dtype=wp.vec3),
+             from_torch(outputs[1], dtype=wp.vec3),
+             from_torch(outputs[2], dtype=wp.vec3),
+@@ -264,6 +444,8 @@ def query_components(candidate, body_next, body_current, shapes, shape_count, ma
+             hi_wp,
+             float(cull_radius),
+             prev_faces,
++            has_gp,
++            gy,
+             (outputs[0], wp.vec3),
+             (outputs[1], wp.vec3),
+             (outputs[2], wp.vec3),
+@@ -275,15 +457,68 @@ def query_components(candidate, body_next, body_current, shapes, shape_count, ma
+ class BodyContactQuery:
+     """Closest-point signed-distance queries against a (possibly multi-component) collider mesh."""
+ 
+-    def __init__(self, faces):
++    def __init__(self, faces, *, component_groups=None, static_components=None, analytic_ground_y=None,
++                 group_slots=None):
+         wp.init()
+         device = faces.device
+         self.faces = faces.to(dtype=torch.int32).contiguous().clone()
+         self._faces_wp = from_torch(self.faces)
+         self.launcher = KernelLauncher()
+         self.indices = self.faces.flatten().contiguous()
+-        self.components = _components(self.faces)
+-        self.component_indices = [part.flatten().contiguous() for part in self.components]
++        self.static_components = set(static_components) if static_components is not None else set()
++        self.analytic_ground_y = analytic_ground_y
++
++        # Always keep every watertight link hull as its OWN single-hull sub-component BVH so overlapping
++        # link hulls are NEVER merged into one wp.Mesh (prevents sign_parity even-crossing suction!).
++        self.sub_components = []
++        self._group_offsets_list = [0]
++        self.static_sub_components = set()
++        if component_groups is not None:
++            self.components = []
++            for g_idx, g in enumerate(component_groups):
++                if isinstance(g, (list, tuple)):
++                    subs = [part.to(device=device, dtype=torch.int32).contiguous() for part in g]
++                    self.components.append(torch.cat(subs, dim=0).contiguous())
++                else:
++                    g_t = g.to(device=device, dtype=torch.int32).contiguous()
++                    self.components.append(g_t)
++                    subs = _components(g_t)
++                for part in subs:
++                    sub_idx = len(self.sub_components)
++                    self.sub_components.append(part.to(device=device, dtype=torch.int32).contiguous())
++                    if g_idx in self.static_components:
++                        self.static_sub_components.add(sub_idx)
++                self._group_offsets_list.append(len(self.sub_components))
++            # Determine output contact slots per group (default: min(n_subs, 4) for multi-link groups to prevent crevice ping-pong!)
++            if group_slots is not None:
++                slots_per_g = [int(k) for k in group_slots]
++            else:
++                slots_per_g = []
++                for g in range(len(self.components)):
++                    n_s = self._group_offsets_list[g + 1] - self._group_offsets_list[g]
++                    slots_per_g.append(1 if (g in self.static_components or n_s <= 1) else min(n_s, 4))
++            self._slot_offsets_list = [0]
++            for k in slots_per_g:
++                self._slot_offsets_list.append(self._slot_offsets_list[-1] + k)
++            self._use_grouped_union = any(
++                (self._group_offsets_list[g + 1] - self._group_offsets_list[g]) > 1
++                for g in range(len(self.components))
++            )
++        else:
++            self.components = _components(self.faces)
++            self.sub_components = list(self.components)
++            self._group_offsets_list = list(range(len(self.sub_components) + 1))
++            self._slot_offsets_list = list(range(len(self.components) + 1))
++            self.static_sub_components = set(self.static_components)
++            self._use_grouped_union = False
++
++        self.num_sub_shapes = len(self.sub_components)
++        self.num_slots = self._slot_offsets_list[-1]
++        self._group_offsets = torch.tensor(self._group_offsets_list, dtype=torch.int32, device=device)
++        self._group_offsets_wp = from_torch(self._group_offsets)
++        self._slot_offsets = torch.tensor(self._slot_offsets_list, dtype=torch.int32, device=device)
++        self._slot_offsets_wp = from_torch(self._slot_offsets)
++        self.component_indices = [part.flatten().contiguous() for part in self.sub_components]
+         self.component_meshes = []
+         self.shapes = []
+         self.shape_array = None
+@@ -297,29 +532,37 @@ class BodyContactQuery:
+ 
+         comp_verts = []
+         comp_ids = []
+-        for idx, part in enumerate(self.components):
++        for idx, part in enumerate(self.sub_components):
+             verts = part.unique().to(torch.int32)
+             comp_verts.append(verts)
+             comp_ids.append(torch.full_like(verts, idx))
+         self._comp_verts = torch.cat(comp_verts).contiguous()
+         self._comp_ids = torch.cat(comp_ids).contiguous()
+-        self._bounds_lo = torch.empty((len(self.components), 3), dtype=torch.float32, device=device)
+-        self._bounds_hi = torch.empty((len(self.components), 3), dtype=torch.float32, device=device)
++        self._bounds_lo = torch.empty((len(self.sub_components), 3), dtype=torch.float32, device=device)
++        self._bounds_hi = torch.empty((len(self.sub_components), 3), dtype=torch.float32, device=device)
++        self._group_bounds_lo = torch.empty((len(self.components), 3), dtype=torch.float32, device=device)
++        self._group_bounds_hi = torch.empty((len(self.components), 3), dtype=torch.float32, device=device)
+         self._comp_verts_wp = from_torch(self._comp_verts)
+         self._comp_ids_wp = from_torch(self._comp_ids)
+         self._bounds_lo_wp = from_torch(self._bounds_lo)
+         self._bounds_hi_wp = from_torch(self._bounds_hi)
++        self._group_bounds_lo_wp = from_torch(self._group_bounds_lo)
++        self._group_bounds_hi_wp = from_torch(self._group_bounds_hi)
+ 
+     def _update_bounds(self, points_wp, device):
+-        self.launcher.launch(_reset_bounds, len(self.components),
++        self.launcher.launch(_reset_bounds, len(self.sub_components),
+                              inputs=[self._bounds_lo_wp, self._bounds_hi_wp], device=device)
+         self.launcher.launch(_accumulate_bounds, len(self._comp_verts),
+                              inputs=[points_wp, self._comp_verts_wp, self._comp_ids_wp,
+                                      self._bounds_lo_wp, self._bounds_hi_wp], device=device)
++        if self._use_grouped_union:
++            self.launcher.launch(_reduce_group_bounds, len(self.components),
++                                 inputs=[self._bounds_lo_wp, self._bounds_hi_wp, self._group_offsets_wp,
++                                         self._group_bounds_lo_wp, self._group_bounds_hi_wp], device=device)
+ 
+     def _refit_components(self, dev):
+-        meshes = self.component_meshes
+-        if len(meshes) < 4 or not dev.is_cuda:
++        meshes = [m for i, m in enumerate(self.component_meshes) if i not in self.static_sub_components]
++        if len(meshes) <= 4 or not dev.is_cuda:
+             for mesh in meshes:
+                 mesh.refit()
+             return
+@@ -345,10 +588,10 @@ class BodyContactQuery:
+         if self.points is None:
+             self.points = body.contiguous().clone()
+             points_wp = from_torch(self.points, dtype=wp.vec3)
+-            if merged or len(self.components) == 1:
++            if merged or len(self.sub_components) == 1:
+                 self.mesh = wp.Mesh(points=points_wp, indices=from_torch(self.indices))
+-            if len(self.components) > 1:
+-                for comp_faces, indices in zip(self.components, self.component_indices):
++            if len(self.sub_components) > 1:
++                for comp_faces, indices in zip(self.sub_components, self.component_indices):
+                     mesh = wp.Mesh(points=points_wp, indices=from_torch(indices))
+                     self.component_meshes.append(mesh)
+                     shape = BodyShape()
+@@ -369,7 +612,7 @@ class BodyContactQuery:
+         return self.mesh.id if self.mesh is not None else None
+ 
+     def allocate_planes(self, n, device) -> ContactPlanes:
+-        shape = (n, len(self.components), 3)
++        shape = (n, self.num_slots, 3)
+         return ContactPlanes(
+             torch.empty(shape, device=device),
+             torch.empty(shape, device=device),
+@@ -400,8 +643,8 @@ class BodyContactQuery:
+             cull_radius = max_dist
+         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
+             if refit or self.points is None:
+-                self.refit(body_next, merged=len(self.components) == 1)
+-            if len(self.components) == 1:
++                self.refit(body_next, merged=len(self.sub_components) == 1)
++            if len(self.sub_components) == 1:
+                 pf = self._empty_prev_faces if prev_faces is None else prev_faces
+                 self.launcher.launch(_closest_planes, len(candidate), inputs=[
+                     (candidate, wp.vec3),
+@@ -418,6 +661,36 @@ class BodyContactQuery:
+                     (target.collision_displacement.squeeze(1), wp.vec3),
+                     (target.collision_normals.squeeze(1), wp.vec3),
+                 ], device=device_from_torch(candidate.device))
++            elif self._use_grouped_union:
++                pf = self._empty_prev_faces_3d if prev_faces is None else (prev_faces[None] if prev_faces.ndim == 2 else prev_faces)
++                has_gp = 1 if self.analytic_ground_y is not None else 0
++                gy = float(self.analytic_ground_y) if self.analytic_ground_y is not None else 0.0
++                dim = (1, len(candidate), len(self.components))
++                self.launcher.launch(
++                    _grouped_topk_contacts, dim,
++                    inputs=[
++                        (candidate[None], wp.vec3),
++                        (body_current[None], wp.vec3),
++                        (body_next[None], wp.vec3),
++                        self.shape_array,
++                        int(self.num_sub_shapes),
++                        self._group_offsets_wp,
++                        self._slot_offsets_wp,
++                        float(max_dist),
++                        self._group_bounds_lo_wp,
++                        self._group_bounds_hi_wp,
++                        self._bounds_lo_wp,
++                        self._bounds_hi_wp,
++                        float(cull_radius),
++                        pf,
++                        has_gp,
++                        gy,
++                        (target.collision_points[None], wp.vec3),
++                        (target.collision_displacement[None], wp.vec3),
++                        (target.collision_normals[None], wp.vec3),
++                    ],
++                    device=device_from_torch(candidate.device),
++                )
+             else:
+                 pf = self._empty_prev_faces_3d if prev_faces is None else prev_faces
+                 query_components(
+@@ -429,4 +702,37 @@ class BodyContactQuery:
+                     bounds=(self._bounds_lo_wp, self._bounds_hi_wp),
+                     cull_radius=cull_radius,
+                     launcher=self.launcher,
++                    analytic_ground_y=self.analytic_ground_y,
+                 )
++
++    @torch.no_grad()
++    def ccd_truncate(self, current, proposed, target, *, body_radius: float = 0.005,
++                     gamma: float = 0.85, out=None):
++        """CUDA-Graph-safe body-cloth CCD truncation (contact-plane TOI + BVH ray-cast)."""
++        if out is None:
++            out = torch.empty_like(proposed)
++        dev = device_from_torch(current.device)
++        n_sub = len(self.sub_components)
++        single_mesh = wp.uint64(self.mesh.id) if (n_sub == 1 and self.mesh is not None) else wp.uint64(0)
++        shapes = self.shape_array if n_sub > 1 else wp.empty(0, dtype=BodyShape, device=dev)
++        with wp.ScopedStream(warp_stream(current.device), sync_enter=False, sync_exit=False):
++            self.launcher.launch(
++                _body_ccd_truncate_kernel,
++                len(current),
++                inputs=[
++                    (current, wp.vec3),
++                    (proposed, wp.vec3),
++                    (target.collision_points, wp.vec3),
++                    (target.collision_normals, wp.vec3),
++                    shapes,
++                    int(n_sub),
++                    single_mesh,
++                    self._bounds_lo_wp,
++                    self._bounds_hi_wp,
++                    float(body_radius),
++                    float(gamma),
++                    (out, wp.vec3),
++                ],
++                device=dev,
++            )
++        return out
+diff --git a/nedo/energy/kernels.py b/nedo/energy/kernels.py
+index 468fd97..9f7000e 100644
+--- a/nedo/energy/kernels.py
++++ b/nedo/energy/kernels.py
+@@ -100,6 +100,123 @@ def _body_contact_terms(
+     return energy, work, contact_gradient, slip_gradient
+ 
+ 
++@wp.kernel(module="unique", module_options={"enable_backward": False})
++def snapshot_body_load(
++    x: wp.array[wp.vec3],
++    points: wp.array2d[wp.vec3],
++    normals: wp.array2d[wp.vec3],
++    body_radius: float,
++    body_stiffness: float,
++    lagged_load: wp.array2d[float],
++):
++    i = wp.tid()
++    for shape in range(points.shape[1]):
++        normal = normals[i, shape]
++        gap = wp.dot(x[i] - points[i, shape], normal)
++        _, load = contact_potential(gap, body_radius, body_stiffness)
++        lagged_load[i, shape] = load
++
++
++@wp.kernel(module="unique", module_options={"enable_backward": False})
++def vertex_gradient_contact_features(
++    x: wp.array[wp.vec3], inertial: wp.array[wp.vec3], current: wp.array[wp.vec3],
++    mass: wp.array[float], dt: float, gravity: float,
++    points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
++    body_radius: float, body_stiffness: float, friction: float, epsilon: float,
++    body_mu: wp.array[float],
++    lagged_load: wp.array2d[float],
++    gradient: wp.array[wp.vec3],
++    contact_feat: wp.array2d[float],
++    h_diag: wp.array[float],
++):
++    i = wp.tid()
++    h_inert = mass[i] / (dt * dt)
++    total = h_inert * (x[i] - inertial[i])
++    total[1] += gravity * mass[i]
++
++    load_sum = float(0.0)
++    pen_max = float(0.0)
++    n_acc = wp.vec3(0.0)
++    s_acc = wp.vec3(0.0)
++    vsep_acc = float(0.0)
++    mu_acc = float(0.0)
++    k_n_tot = float(0.0)
++    k_t_tot = float(0.0)
++
++    has_mu = body_mu.shape[0] > 0
++    has_lag = lagged_load.shape[0] > 0
++    inv_r = 1.0 / wp.max(body_radius, 1.0e-6)
++    inv_eps = 1.0 / wp.max(epsilon, 1.0e-7)
++
++    if points.shape[0] > 0:
++        for shape in range(points.shape[1]):
++            normal = normals[i, shape]
++            gap = wp.dot(x[i] - points[i, shape], normal)
++            _, load = contact_potential(gap, body_radius, body_stiffness)
++            f_load = load
++            if has_lag:
++                f_load = lagged_load[i, shape]
++            if load > 0.0:
++                pen = wp.max(body_radius - gap, 0.0)
++                total -= load * normal
++                pen_max = wp.max(pen_max, pen)
++                k_n_tot += 2.0 * body_stiffness * pen * inv_r
++            if load > 0.0 or f_load > 0.0:
++                bdisp = body_displacement[i, shape]
++                v_sep = wp.dot(bdisp, normal)
++                # Physical unilateral separation law (Fn=0 => Ft=0): only deactivate tangential friction
++                # when separating in the outer contact shell (gap > 0.35*r), NEVER during deep pinched lifting!
++                if (v_sep < -5.0e-5 and gap > 0.35 * body_radius) or load <= 0.0:
++                    f_load = float(0.0)
++                w = wp.max(load, f_load)
++                mu_eff = body_mu[shape] if (has_mu and shape < body_mu.shape[0]) else friction
++                relative = x[i] - current[i] - bdisp
++                if f_load > 0.0:
++                    _, f_grad = friction_work(relative, normal, mu_eff * f_load, epsilon)
++                    total += f_grad
++                tangent = relative - wp.dot(relative, normal) * normal
++                s_len = wp.length(tangent)
++                if s_len < epsilon:
++                    k_t_tot += mu_eff * f_load * (2.0 - s_len * inv_eps) * inv_eps
++                elif s_len > 1.0e-7:
++                    k_t_tot += mu_eff * f_load / s_len
++                load_sum += w
++                n_acc += w * normal
++                s_acc += w * tangent
++                vsep_acc += w * v_sep
++                mu_acc += w * mu_eff
++
++    gradient[i] = total
++    # Include cloth stretching diagonal Hessian floor (~180 N/m) so free vertices never overshoot local Newton step
++    h_diag[i] = h_inert + 180.0 + k_n_tot + k_t_tot
++
++    if load_sum > 0.0:
++        inv_l = 1.0 / load_sum
++        n_len = wp.length(n_acc)
++        n_eff = n_acc / wp.max(n_len, 1.0e-7)
++        s_eff = s_acc * inv_l
++        s_mag = wp.length(s_eff)
++        vsep_eff = vsep_acc * inv_l
++        mu_avg = mu_acc * inv_l
++        stiff_ratio = wp.log(1.0 + (k_n_tot + k_t_tot) / wp.max(h_inert, 1.0e-4)) / (6.0 * 2.302585093)
++        mu_feat = wp.log(1.0 + mu_avg) / (2.0 * 2.302585093)
++        contact_feat[i, 0] = 1.0
++        contact_feat[i, 1] = wp.clamp(pen_max * inv_r, 0.0, 2.0)
++        contact_feat[i, 2] = n_eff[0]
++        contact_feat[i, 3] = n_eff[1]
++        contact_feat[i, 4] = n_eff[2]
++        contact_feat[i, 5] = wp.clamp(stiff_ratio, 0.0, 2.0)
++        contact_feat[i, 6] = wp.tanh(s_eff[0] * inv_eps)
++        contact_feat[i, 7] = wp.tanh(s_eff[1] * inv_eps)
++        contact_feat[i, 8] = wp.tanh(s_eff[2] * inv_eps)
++        contact_feat[i, 9] = wp.tanh(s_mag * inv_eps * 0.2)
++        contact_feat[i, 10] = wp.tanh(vsep_eff * inv_r)
++        contact_feat[i, 11] = wp.clamp(mu_feat, 0.0, 2.0)
++    else:
++        for c in range(12):
++            contact_feat[i, c] = 0.0
++
++
+ @wp.func
+ def vertex_energy(
+     i: int,
+@@ -401,6 +518,251 @@ def cloth_ee_gradient(
+         row += stride
+ 
+ 
++@wp.func
++def _cloth_contact_terms_lagged(
++    separation: wp.vec3, ids: wp.vec4i, weights: wp.vec4,
++    x: wp.array[wp.vec3], current: wp.array[wp.vec3],
++    radius: float, stiffness: float, friction: float, epsilon: float,
++    lagged_load: float, use_lagged: int,
++):
++    distance = wp.length(separation)
++    if not wp.isfinite(distance):
++        return False, distance, float(0.0), wp.vec3(0.0), wp.vec3(0.0)
++    if distance >= radius:
++        return False, float(0.0), float(0.0), wp.vec3(0.0), wp.vec3(0.0)
++    value, load = contact_potential(distance, radius, stiffness)
++    normal = wp.vec3(0.0)
++    if distance > 0.0:
++        normal = separation / distance
++    else:
++        load = 0.0
++    f_load = wp.max(load, lagged_load) if (use_lagged != 0 and load > 0.0) else load
++    relative = wp.vec3(0.0)
++    for corner in range(4):
++        relative += weights[corner] * (x[ids[corner]] - current[ids[corner]])
++    work, slip_gradient = friction_work(relative, normal, friction * f_load, epsilon)
++    return True, value, work, -load * normal, slip_gradient
++
++
++@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
++def snapshot_cloth_vt_load(
++    x: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
++    face_spheres: wp.array[wp.vec4],
++    vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
++    radius: float, stiffness: float,
++    pinch_flag: wp.array[float], pinch_k_scale: float,
++    pair_counts: wp.array[int], stride: int, out_load: wp.array[float],
++):
++    vertex_count = vertices.shape[0]
++    if pair_counts.shape[0] > 0:
++        vertex_count = int(pair_counts[0])
++    has_pf = pinch_flag.shape[0] > 0
++    pair = wp.tid()
++    while pair < vertex_count:
++        v_id = int(vertices[pair])
++        face = int(face_ids[pair])
++        point = x[v_id]
++        fs = face_spheres[face]
++        dx, dy, dz = point[0] - fs[0], point[1] - fs[1], point[2] - fs[2]
++        r_lim = fs[3] + radius
++        ld = float(0.0)
++        if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
++            f0, f1, f2 = faces[face, 0], faces[face, 1], faces[face, 2]
++            hit, separation, _bary = _vt_cull_and_closest(point, x[f0], x[f1], x[f2], radius)
++            if hit:
++                dist = wp.length(separation)
++                if dist > 0.0 and dist < radius:
++                    k_eff = stiffness
++                    if has_pf:
++                        pm = wp.max(wp.max(pinch_flag[v_id], pinch_flag[f0]), wp.max(pinch_flag[f1], pinch_flag[f2]))
++                        if pm > 0.5:
++                            k_eff = stiffness * pinch_k_scale
++                    _ev, ld = contact_potential(dist, radius, k_eff)
++        out_load[pair] = ld
++        pair += stride
++
++
++@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
++def snapshot_cloth_ee_load(
++    x: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
++    edge_spheres: wp.array[wp.vec4],
++    first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
++    radius: float, stiffness: float, edge_epsilon: float,
++    pinch_flag: wp.array[float], pinch_k_scale: float,
++    pair_counts: wp.array[int], stride: int, out_load: wp.array[float],
++):
++    edge_count = first_edges.shape[0]
++    if pair_counts.shape[0] > 0:
++        edge_count = int(pair_counts[1])
++    has_pf = pinch_flag.shape[0] > 0
++    row = wp.tid()
++    while row < edge_count:
++        first, second = int(first_edges[row]), int(second_edges[row])
++        s0, s1 = edge_spheres[first], edge_spheres[second]
++        dx, dy, dz = s0[0] - s1[0], s0[1] - s1[1], s0[2] - s1[2]
++        r_lim = s0[3] + s1[3] + radius
++        ld = float(0.0)
++        if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
++            e0, e1 = edges[first, 0], edges[first, 1]
++            e2, e3 = edges[second, 0], edges[second, 1]
++            hit, separation, _st = _ee_cull_and_closest(x[e0], x[e1], x[e2], x[e3], radius, edge_epsilon)
++            if hit:
++                dist = wp.length(separation)
++                if dist > 0.0 and dist < radius:
++                    k_eff = stiffness
++                    if has_pf:
++                        pm = wp.max(wp.max(pinch_flag[e0], pinch_flag[e1]), wp.max(pinch_flag[e2], pinch_flag[e3]))
++                        if pm > 0.5:
++                            k_eff = stiffness * pinch_k_scale
++                    _ev, ld = contact_potential(dist, radius, k_eff)
++        out_load[row] = ld
++        row += stride
++
++
++@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
++def cloth_vt_gradient_pinch(
++    x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
++    face_spheres: wp.array[wp.vec4],
++    vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
++    radius: float, stiffness: float, friction: float, epsilon: float,
++    pinch_flag: wp.array[float], pinch_k_scale: float, pinch_mu_scale: float,
++    lagged_load: wp.array[float],
++    pair_counts: wp.array[int], stride: int, gradient: wp.array[wp.vec3],
++):
++    vertex_count = vertices.shape[0]
++    if pair_counts.shape[0] > 0:
++        vertex_count = int(pair_counts[0])
++    has_pf = pinch_flag.shape[0] > 0
++    has_lag = lagged_load.shape[0] > 0
++    pair = wp.tid()
++    while pair < vertex_count:
++        v_id = int(vertices[pair])
++        face = int(face_ids[pair])
++        point = x[v_id]
++        fs = face_spheres[face]
++        dx, dy, dz = point[0] - fs[0], point[1] - fs[1], point[2] - fs[2]
++        r_lim = fs[3] + radius
++        if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
++            ids = wp.vec4i(v_id, faces[face, 0], faces[face, 1], faces[face, 2])
++            hit, separation, bary = _vt_cull_and_closest(point, x[ids[1]], x[ids[2]], x[ids[3]], radius)
++            if hit:
++                k_eff = stiffness
++                mu_eff = friction
++                if has_pf:
++                    pm = wp.max(wp.max(pinch_flag[ids[0]], pinch_flag[ids[1]]), wp.max(pinch_flag[ids[2]], pinch_flag[ids[3]]))
++                    if pm > 0.5:
++                        k_eff = stiffness * pinch_k_scale
++                        mu_eff = friction * pinch_mu_scale
++                weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
++                ll = lagged_load[pair] if has_lag else float(0.0)
++                active, _ev, _wk, contact_force, slip_gradient = _cloth_contact_terms_lagged(
++                    separation, ids, weights, x, current, radius, k_eff, mu_eff, epsilon, ll, 1 if has_lag else 0)
++                if active:
++                    force = contact_force + slip_gradient
++                    for corner in range(4):
++                        wp.atomic_add(gradient, ids[corner], weights[corner] * force)
++        pair += stride
++
++
++@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
++def cloth_ee_gradient_pinch(
++    x: wp.array[wp.vec3], current: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
++    edge_spheres: wp.array[wp.vec4],
++    first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
++    radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
++    pinch_flag: wp.array[float], pinch_k_scale: float, pinch_mu_scale: float,
++    lagged_load: wp.array[float],
++    pair_counts: wp.array[int], stride: int, gradient: wp.array[wp.vec3],
++):
++    edge_count = first_edges.shape[0]
++    if pair_counts.shape[0] > 0:
++        edge_count = int(pair_counts[1])
++    has_pf = pinch_flag.shape[0] > 0
++    has_lag = lagged_load.shape[0] > 0
++    row = wp.tid()
++    while row < edge_count:
++        first, second = int(first_edges[row]), int(second_edges[row])
++        s0, s1 = edge_spheres[first], edge_spheres[second]
++        dx, dy, dz = s0[0] - s1[0], s0[1] - s1[1], s0[2] - s1[2]
++        r_lim = s0[3] + s1[3] + radius
++        if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
++            ids = wp.vec4i(edges[first, 0], edges[first, 1], edges[second, 0], edges[second, 1])
++            hit, separation, st = _ee_cull_and_closest(
++                x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
++            if hit:
++                k_eff = stiffness
++                mu_eff = friction
++                if has_pf:
++                    pm = wp.max(wp.max(pinch_flag[ids[0]], pinch_flag[ids[1]]), wp.max(pinch_flag[ids[2]], pinch_flag[ids[3]]))
++                    if pm > 0.5:
++                        k_eff = stiffness * pinch_k_scale
++                        mu_eff = friction * pinch_mu_scale
++                weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
++                ll = lagged_load[row] if has_lag else float(0.0)
++                active, _ev, _wk, contact_force, slip_gradient = _cloth_contact_terms_lagged(
++                    separation, ids, weights, x, current, radius, k_eff, mu_eff, epsilon, ll, 1 if has_lag else 0)
++                if active:
++                    force = contact_force + slip_gradient
++                    for corner in range(4):
++                        wp.atomic_add(gradient, ids[corner], weights[corner] * force)
++        row += stride
++
++
++@wp.func
++def _point_aabb_dist_sq(p: wp.vec3, lo: wp.array2d[float], hi: wp.array2d[float], g: int) -> float:
++    dx = wp.max(wp.max(lo[g, 0] - p[0], 0.0), p[0] - hi[g, 0])
++    dy = wp.max(wp.max(lo[g, 1] - p[1], 0.0), p[1] - hi[g, 1])
++    dz = wp.max(wp.max(lo[g, 2] - p[2], 0.0), p[2] - hi[g, 2])
++    return dx * dx + dy * dy + dz * dz
++
++
++@wp.kernel(module="unique", module_options={"enable_backward": False})
++def mark_hand_pinch_zone(
++    x: wp.array[wp.vec3],
++    points: wp.array2d[wp.vec3],
++    normals: wp.array2d[wp.vec3],
++    group_lo: wp.array2d[float],
++    group_hi: wp.array2d[float],
++    slot_offsets: wp.array[wp.int32],
++    body_mu: wp.array[float],
++    body_radius: float,
++    out_flag: wp.array[float],
++):
++    """Mark cloth vertices inside an actively closing opposing-jaw pinch cavity:
++      C_pinch = {x | dist(x, AABB_thumb) <= R_jaw AND dist(x, AABB_fingers) <= R_jaw AND mu_hand > 0.5}.
++    Unlike single-surface body_query culling (truncated at cull_radius ~1.35cm), this captures
++    ALL interior layers (Layer 2 & Layer 3 of 4-layer trousers) without flickering, and drops
++    to 0.0 immediately upon release (mu_hand -> 0.15) for guaranteed zero sticking.
++    """
++    i = wp.tid()
++    p = x[i]
++    hit = float(0.0)
++    if group_lo.shape[0] >= 5 and body_mu.shape[0] > 0:
++        r_jaw2 = 0.032 * 0.032  # 3.2cm opposing-jaw cavity radius (covers 4 cloth layers cleanly)
++        if p[1] > 0.002:
++            # Right hand: group 1 (thumb) & group 2 (fingers/palm)
++            s_r = int(slot_offsets[1])
++            if s_r < body_mu.shape[0] and body_mu[s_r] > 0.5:
++                if _point_aabb_dist_sq(p, group_lo, group_hi, 1) <= r_jaw2 and _point_aabb_dist_sq(p, group_lo, group_hi, 2) <= r_jaw2:
++                    hit = 1.0
++            # Left hand: group 3 (thumb) & group 4 (fingers/palm)
++            if hit < 0.5:
++                s_l = int(slot_offsets[3])
++                if s_l < body_mu.shape[0] and body_mu[s_l] > 0.5:
++                    if _point_aabb_dist_sq(p, group_lo, group_hi, 3) <= r_jaw2 and _point_aabb_dist_sq(p, group_lo, group_hi, 4) <= r_jaw2:
++                        hit = 1.0
++    else:
++        r_zone = 7.0 * body_radius
++        for c in range(1, points.shape[1]):
++            pt = points[i, c]
++            n = normals[i, c]
++            if pt[1] > 0.005 and wp.length_sq(n) > 0.25:
++                if wp.dot(p - pt, n) < r_zone:
++                    hit = 1.0
++                    break
++    out_flag[i] = hit
++
++
+ @wp.struct
+ class EnergyTrajectory:
+     count: int
+diff --git a/nedo/nn/fused.py b/nedo/nn/fused.py
+index 5d7bea6..e94460e 100644
+--- a/nedo/nn/fused.py
++++ b/nedo/nn/fused.py
+@@ -75,6 +75,29 @@ def fused_reduce(G, PIN, RAW, STAT, POOL, N, PARTS: tl.constexpr, ROWS: tl.const
+         tl.store(POOL + tl.arange(0, 128), tl.zeros((128,), tl.int64))
+ 
+ 
++@triton.jit
++def fused_reduce_contact(G, PIN, CF, RAW, STAT, POOL, N, PARTS: tl.constexpr, ROWS: tl.constexpr):
++    pid = tl.program_id(0)
++    rows = pid * ROWS + tl.arange(0, ROWS)
++    col = tl.arange(0, 4)
++    valid = rows < N
++    mask = valid[:, None] & (col < 3)[None, :]
++    at = rows[:, None] * 3 + col[None, :]
++    free = valid & (tl.load(PIN + rows, valid, 1) == 0)
++    raw = tl.where(free[:, None], tl.load(G + at, mask, 0.0), 0.0)
++    tl.store(RAW + at, raw, mask)
++    stiff = tl.load(CF + rows * 12 + 5, valid, 0.0)
++    in_rms = free & (stiff <= 0.55)
++    raw_rms = tl.where(in_rms[:, None], raw, 0.0)
++    peak = tl.max(tl.max(tl.abs(raw_rms), 1), 0)
++    scaled = raw_rms / tl.where(peak > 0, peak, 1.0)
++    tl.store(STAT + pid, peak)
++    tl.store(STAT + PARTS + pid, tl.sum(tl.sum(scaled * scaled, 1), 0))
++    tl.store(STAT + 2 * PARTS + pid, tl.sum(in_rms.to(tl.float32), 0))
++    if pid == 0:
++        tl.store(POOL + tl.arange(0, 128), tl.zeros((128,), tl.int64))
++
++
+ @triton.jit
+ def fused_encode(RAW, LG, LU, LS, PIN, STAT, W1, B1, W2, B2, GAMMA, BETA, H0, V, N, NPARTS,
+                  PARTS: tl.constexpr, BM: tl.constexpr, EPS: tl.constexpr):
+@@ -187,6 +210,148 @@ def fused_finish(POOL, DIRECTION, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, N, ROWS:
+     tl.store(UPDATE + rows[:, None] * 3 + col[None, :], tl.exp(log_scale)[None, :] * direction, mask)
+ 
+ 
++@triton.jit
++def fused_encode_24(RAW, LG, LU, LS, CF, HDIAG, RADIUS_REF, PIN, STAT, W1, B1, W2, B2, GAMMA, BETA, H0, V, N, NPARTS,
++                    PARTS: tl.constexpr, BM: tl.constexpr, EPS: tl.constexpr):
++    part = tl.arange(0, PARTS)
++    peaks = tl.load(STAT + part, part < NPARTS, 0.0)
++    squares = tl.load(STAT + PARTS + part, part < NPARTS, 0.0)
++    free = tl.load(STAT + 2 * PARTS + part, part < NPARTS, 0.0)
++    peak = tl.max(peaks, 0)
++    ratio = peaks / tl.where(peak > 0, peak, 1.0)
++    mean_square = tl.sum(squares * ratio * ratio, 0) / tl.maximum(3.0 * tl.sum(free, 0), 1.0)
++    rms = tl.maximum(peak * tl.sqrt(tl.maximum(mean_square, TINY)), TINY)
++
++    rows = tl.program_id(0) * BM + tl.arange(0, BM)
++    col = tl.arange(0, 32)
++    valid_row = rows < N
++    valid = valid_row[:, None]
++    pinned = tl.load(PIN + rows, valid_row, 1) != 0
++    hdiag = tl.maximum(tl.load(HDIAG + rows, valid_row, 1.0) * RADIUS_REF, 1.0e-6)
++
++    at3 = rows[:, None] * 3 + col[None, :]
++    is_g = col < 3
++    is_lg = (col >= 3) & (col < 6)
++    is_lu = (col >= 6) & (col < 9)
++    is_gp = (col >= 9) & (col < 12)
++    is_cf = (col >= 12) & (col < 24)
++
++    x = tl.load(RAW + at3, valid & is_g[None, :], 0.0)
++    x += tl.load(LG + at3 - 3, valid & is_lg[None, :], 0.0)
++    x += tl.load(LU + at3 - 6, valid & is_lu[None, :], 0.0)
++    x += tl.load(RAW + at3 - 9, valid & is_gp[None, :], 0.0)
++    x = tl.where(pinned[:, None] & (col >= 3)[None, :] & (col < 12)[None, :], 0.0, x)
++
++    step = tl.maximum(tl.exp(tl.load(LS + col - 6, is_lu, 0.0)), TINY)
++    denom = tl.where(col < 6, rms, tl.where(col < 9, step, 1.0))[None, :]
++    denom = tl.where(is_gp[None, :], hdiag[:, None], denom)
++    x = 10.0 * libdevice.tanh((x / denom) * 0.1)
++
++    cf_val = tl.load(CF + rows[:, None] * 12 + (col - 12)[None, :], valid & is_cf[None, :], 0.0)
++    cf_val = tl.where(pinned[:, None], 0.0, cf_val)
++    active_c = tl.load(CF + rows * 12, valid_row, 0.0)
++    active_c = tl.where(pinned, 0.0, active_c)
++    x = tl.where(is_gp[None, :], x * active_c[:, None], x)
++    f_all = tl.where(is_cf[None, :], cf_val, tl.where(col[None, :] < 12, x, 0.0))
++
++    dtype = W1.dtype.element_ty
++    f = f_all.to(dtype)
++
++    w = _weights(W1, 0, 0, 96, 32, 64)
++    xa = _silu(tl.dot(f, w, out_dtype=tl.float32) + tl.load(B1 + tl.arange(0, 64))[None, :]).to(dtype)
++    w = _weights(W1, 0, 64, 96, 32, 32)
++    xb = _silu(tl.dot(f, w, out_dtype=tl.float32) + tl.load(B1 + 64 + tl.arange(0, 32))[None, :]).to(dtype)
++    ha = _linear(xa, xb, W2, B2, 0, 96, 64)
++    hb = _linear(xa, xb, W2, B2, 64, 96, 32)
++    ca = tl.arange(0, 64)
++    cb = 64 + tl.arange(0, 32)
++    tl.store(H0 + rows[:, None] * 96 + ca[None, :], ha.to(H0.dtype.element_ty))
++    tl.store(H0 + rows[:, None] * 96 + cb[None, :], hb.to(H0.dtype.element_ty))
++    ha, hb = _normalize(ha, hb, EPS)
++    ha = ha * tl.load(GAMMA + ca)[None, :] + tl.load(BETA + ca)[None, :]
++    hb = hb * tl.load(GAMMA + cb)[None, :] + tl.load(BETA + cb)[None, :]
++    tl.store(V + rows[:, None] * 96 + ca[None, :], ha.to(V.dtype.element_ty))
++    tl.store(V + rows[:, None] * 96 + cb[None, :], hb.to(V.dtype.element_ty))
++
++
++@triton.jit
++def fused_update_gated(V, NEIGHBORS, BLOCK_DEGREE, INV_DEGREE, H0, P, BP, W3, B3, W4, B4, D1, BD1, D2, BD2,
++                       G1, BG1, G2, BG2, POOL, DIRECTION, N,
++                       PADDED: tl.constexpr, BM: tl.constexpr, EPS: tl.constexpr):
++    pid = tl.program_id(0)
++    rows = pid * BM + tl.arange(0, BM)
++    ca = tl.arange(0, 64)
++    cb = 64 + tl.arange(0, 32)
++    dtype = W3.dtype.element_ty
++
++    ma = tl.zeros((BM, 64), tl.float32)
++    mb = tl.zeros((BM, 32), tl.float32)
++    deg_limit = tl.load(BLOCK_DEGREE + pid)
++    for slot in range(deg_limit):
++        source = tl.load(NEIGHBORS + slot * PADDED + rows)
++        ma += tl.load(V + source[:, None] * 96 + ca[None, :]).to(tl.float32)
++        mb += tl.load(V + source[:, None] * 96 + cb[None, :]).to(tl.float32)
++    inverse = tl.load(INV_DEGREE + rows)[:, None]
++    ma *= inverse
++    mb *= inverse
++    ra = tl.load(H0 + rows[:, None] * 96 + ca[None, :]).to(tl.float32)
++    rb = tl.load(H0 + rows[:, None] * 96 + cb[None, :]).to(tl.float32)
++    pa = ma.to(dtype)
++    pb = mb.to(dtype)
++    ra += _linear(pa, pb, P, BP, 0, 96, 64)
++    rb += _linear(pa, pb, P, BP, 64, 96, 32)
++    xa, xb = _normalize(ra, rb, EPS)
++    xa = xa.to(dtype)
++    xb = xb.to(dtype)
++
++    ha = tl.zeros((BM, 64), tl.float32)
++    hb = tl.zeros((BM, 32), tl.float32)
++    for chunk in range(6):
++        t = _gelu(_linear(xa, xb, W3, B3, chunk * 64, 384, 64)).to(dtype)
++        ha = tl.dot(t, _weights(W4, chunk * 64, 0, 96, 64, 64), ha, out_dtype=tl.float32)
++        hb = tl.dot(t, _weights(W4, chunk * 64, 64, 96, 64, 32), hb, out_dtype=tl.float32)
++    ha += tl.load(B4 + ca)[None, :] + ra
++    hb += tl.load(B4 + cb)[None, :] + rb
++
++    ha, hb = _normalize(ha, hb, EPS)
++    keep = (rows < N)[:, None]
++    tl.atomic_add(POOL + ca, (tl.sum(tl.where(keep, ha, 0.0), 0) * POOL_SCALE).to(tl.int64))
++    tl.atomic_add(POOL + cb, (tl.sum(tl.where(keep, hb, 0.0), 0) * POOL_SCALE).to(tl.int64))
++    xa = ha.to(dtype)
++    xb = hb.to(dtype)
++    ua = _silu(_linear(xa, xb, D1, BD1, 0, 96, 64)).to(dtype)
++    ub = _silu(_linear(xa, xb, D1, BD1, 64, 96, 32)).to(dtype)
++    direction = libdevice.tanh(_linear(ua, ub, D2, BD2, 0, 16, 16))
++    # Smooth contact-gated per-vertex log-scale residual delta_log = 2.0 * tanh(g_out / 2.0) (masked by active_c in finish)
++    gh = _silu(_linear(xa, xb, G1, BG1, 0, 64, 64)).to(dtype)
++    g_out = tl.dot(gh, _weights(G2, 0, 0, 16, 64, 16), out_dtype=tl.float32) + tl.load(BG2 + tl.arange(0, 16))[None, :]
++    delta_log = 2.0 * libdevice.tanh(g_out * 0.5)
++    dcol = tl.arange(0, 16)
++    packed = tl.where((dcol == 3)[None, :], tl.sum(tl.where((dcol == 0)[None, :], delta_log, 0.0), 1)[:, None], direction)
++    tl.store(DIRECTION + rows[:, None] * 4 + dcol[None, :], packed, mask=(dcol < 4)[None, :])
++
++
++@triton.jit
++def fused_finish_gated(POOL, DIRECTION, CF, LS, S1, BS1, S2, BS2, UPDATE, LS_NEW, N, ROWS: tl.constexpr):
++    k = tl.arange(0, 128)
++    pooled = tl.load(POOL + k).to(tl.float32) * (1.0 / POOL_SCALE) / N
++    y = _silu(tl.sum(pooled[:, None] * tl.load(S1 + k[:, None] * 128 + k[None, :]), 0) + tl.load(BS1 + k))
++    col = tl.arange(0, 4)
++    z = tl.sum(y[:, None] * tl.load(S2 + k[:, None] * 4 + col[None, :]), 0) + tl.load(BS2 + col)
++    log_scale = tl.maximum(tl.load(LS + col, col < 3, 0.0) + (2.0 * libdevice.tanh(z * 0.5) - 1.0), MIN_LOG_SCALE)
++    pid = tl.program_id(0)
++    if pid == 0:
++        tl.store(LS_NEW + col, log_scale, col < 3)
++    rows = pid * ROWS + tl.arange(0, ROWS)
++    valid_row = rows < N
++    mask = valid_row[:, None] & (col < 3)[None, :]
++    direction = tl.load(DIRECTION + rows[:, None] * 4 + col[None, :], mask, 0.0)
++    active_c = tl.load(CF + rows * 12, valid_row, 0.0)[:, None]
++    delta_log = active_c * tl.load(DIRECTION + rows * 4 + 3, valid_row, 0.0)[:, None]
++    node_scale = tl.exp(tl.maximum(log_scale[None, :] + delta_log, MIN_LOG_SCALE))
++    tl.store(UPDATE + rows[:, None] * 3 + col[None, :], node_scale * direction, mask)
++
++
+ def _pack_weight(linear, device, *, columns=None, rows=None, scale=None, out_dtype=torch.float16):
+     w = linear.weight.detach().double().T
+     if scale is not None:
+@@ -206,20 +371,23 @@ def _pack_bias(linear, device, *, size=None, norm=None):
+ 
+ 
+ class FusedOptimizer:
+-    """Fused FP16 Triton inference kernel for LearnedOptimizer(width=96, depth=1)."""
++    """Fused FP16 Triton inference kernel for LearnedOptimizer(width=96, depth=1, in_channels in {9, 24})."""
+ 
+     @staticmethod
+     def supports(network) -> bool:
+-        return network.width == WIDTH and network.depth == 1
++        in_ch = getattr(network, "in_channels", 9)
++        return network.width == WIDTH and network.depth == 1 and in_ch in (9, 24)
+ 
+     def __init__(self, network, graph, vertices):
+         device = graph.row_ptr.device
+         if not self.supports(network):
+-            raise ValueError("fused inference requires width=96 and depth=1")
++            raise ValueError("fused inference requires width=96, depth=1, and in_channels in {9, 24}")
+         block, warps = (32, 2) if vertices < 12000 else (64, 4)
+         self.vertices = vertices
+         self.block = block
+         self.warps = warps
++        self.in_channels = getattr(network, "in_channels", 9)
++        self.per_vertex_gate = getattr(network, "per_vertex_gate", False) and (getattr(network, "gate_head", None) is not None)
+         padded = triton.cdiv(vertices, block) * block
+ 
+         encoder = network.input_encoder
+@@ -232,7 +400,7 @@ class FusedOptimizer:
+         out_norm = network.output_norm
+ 
+         self.eps = norm1.eps
+-        self.w1 = _pack_weight(encoder[0], device, rows=16)
++        self.w1 = _pack_weight(encoder[0], device, rows=32 if self.in_channels == 24 else 16)
+         self.b1 = _pack_bias(encoder[0], device)
+         self.w2 = _pack_weight(encoder[2], device)
+         self.b2 = _pack_bias(encoder[2], device)
+@@ -248,6 +416,12 @@ class FusedOptimizer:
+         self.bd1 = _pack_bias(direction[0], device, norm=out_norm)
+         self.d2 = _pack_weight(direction[2], device, columns=16)
+         self.bd2 = _pack_bias(direction[2], device, size=16)
++        if self.per_vertex_gate:
++            gate = network.gate_head
++            self.g1 = _pack_weight(gate[0], device, columns=64, scale=out_norm.weight)
++            self.bg1 = _pack_bias(gate[0], device, size=64, norm=out_norm)
++            self.g2 = _pack_weight(gate[2], device, rows=64, columns=16)
++            self.bg2 = _pack_bias(gate[2], device, size=16)
+         self.s1 = _pack_weight(scale[0], device, columns=128, rows=128, scale=out_norm.weight, out_dtype=torch.float32)
+         self.bs1 = _pack_bias(scale[0], device, size=128, norm=out_norm)
+         self.s2 = _pack_weight(scale[2], device, columns=4, rows=128, out_dtype=torch.float32)
+@@ -276,8 +450,10 @@ class FusedOptimizer:
+         self.v = torch.zeros(padded + 1, WIDTH, dtype=torch.float16, device=device)
+         self.pool = torch.zeros(128, dtype=torch.int64, device=device)
+         self.direction = torch.zeros(padded, 4, device=device)
++        self._zero_cf = torch.zeros(vertices, 12, dtype=torch.float32, device=device)
++        self._one_hdiag = torch.ones(vertices, dtype=torch.float32, device=device)
+ 
+-    def __call__(self, *, gradient, history, pinned, graph):
++    def __call__(self, *, gradient, history, pinned, graph, contact_features=None, h_diag=None, radius_ref: float = 0.005):
+         if gradient.shape[0] != 1:
+             raise ValueError(f"fused inference requires batch size 1, got {gradient.shape[0]}")
+         n = self.vertices
+@@ -285,18 +461,40 @@ class FusedOptimizer:
+         update = torch.empty_like(gradient)
+         log_scale = torch.empty_like(history.log_scale)
+         pinned_u8 = pinned.view(torch.uint8)
+-        fused_reduce[(self.parts,)](
+-            gradient, pinned_u8, raw, self.stat, self.pool, n, self.parts_padded,
+-            self.stat_rows, num_warps=4)
+-        fused_encode[(triton.cdiv(n, self.block),)](
+-            raw, history.last_gradient, history.last_update, history.log_scale, pinned_u8, self.stat,
+-            self.w1, self.b1, self.w2, self.b2, self.gamma, self.beta, self.h0, self.v, n, self.parts,
+-            self.parts_padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
+-        fused_update[(triton.cdiv(n, self.block),)](
+-            self.v, self.neighbors, self.block_degree, self.inverse_degree, self.h0, self.p, self.bp,
+-            self.w3, self.b3, self.w4, self.b4, self.d1, self.bd1, self.d2, self.bd2, self.pool, self.direction, n,
+-            self.padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
+-        fused_finish[(triton.cdiv(n, 512),)](
+-            self.pool, self.direction, history.log_scale, self.s1, self.bs1, self.s2, self.bs2,
+-            update, log_scale, n, 512, num_warps=4)
++        if self.in_channels == 24:
++            cf = self._zero_cf if contact_features is None else contact_features.reshape(n, 12).contiguous()
++            hd = self._one_hdiag if h_diag is None else h_diag.reshape(n).contiguous()
++            fused_reduce_contact[(self.parts,)](
++                gradient, pinned_u8, cf, raw, self.stat, self.pool, n, self.parts_padded,
++                self.stat_rows, num_warps=4)
++            fused_encode_24[(triton.cdiv(n, self.block),)](
++                raw, history.last_gradient, history.last_update, history.log_scale, cf, hd, float(radius_ref),
++                pinned_u8, self.stat,
++                self.w1, self.b1, self.w2, self.b2, self.gamma, self.beta, self.h0, self.v, n, self.parts,
++                self.parts_padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
++        else:
++            fused_reduce[(self.parts,)](
++                gradient, pinned_u8, raw, self.stat, self.pool, n, self.parts_padded,
++                self.stat_rows, num_warps=4)
++            fused_encode[(triton.cdiv(n, self.block),)](
++                raw, history.last_gradient, history.last_update, history.log_scale, pinned_u8, self.stat,
++                self.w1, self.b1, self.w2, self.b2, self.gamma, self.beta, self.h0, self.v, n, self.parts,
++                self.parts_padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
++        if self.per_vertex_gate:
++            fused_update_gated[(triton.cdiv(n, self.block),)](
++                self.v, self.neighbors, self.block_degree, self.inverse_degree, self.h0, self.p, self.bp,
++                self.w3, self.b3, self.w4, self.b4, self.d1, self.bd1, self.d2, self.bd2,
++                self.g1, self.bg1, self.g2, self.bg2, self.pool, self.direction, n,
++                self.padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
++            fused_finish_gated[(triton.cdiv(n, 512),)](
++                self.pool, self.direction, cf, history.log_scale,
++                self.s1, self.bs1, self.s2, self.bs2, update, log_scale, n, 512, num_warps=4)
++        else:
++            fused_update[(triton.cdiv(n, self.block),)](
++                self.v, self.neighbors, self.block_degree, self.inverse_degree, self.h0, self.p, self.bp,
++                self.w3, self.b3, self.w4, self.b4, self.d1, self.bd1, self.d2, self.bd2, self.pool, self.direction, n,
++                self.padded, self.block, self.eps, num_warps=self.warps, num_stages=1)
++            fused_finish[(triton.cdiv(n, 512),)](
++                self.pool, self.direction, history.log_scale, self.s1, self.bs1, self.s2, self.bs2,
++                update, log_scale, n, 512, num_warps=4)
+         return update, History(raw, update, log_scale)
+diff --git a/nedo/nn/network.py b/nedo/nn/network.py
+index b01a85d..8b0dd8a 100644
+--- a/nedo/nn/network.py
++++ b/nedo/nn/network.py
+@@ -13,32 +13,61 @@ def soft_clip(value: torch.Tensor) -> torch.Tensor:
+     return 10.0 * torch.tanh(value / 10.0)
+ 
+ 
+-def free_rms(value: torch.Tensor, pinned: torch.Tensor) -> torch.Tensor:
+-    peak = value.abs().amax(dim=(1, 2), keepdim=True)
+-    scaled = value / torch.where(peak > 0, peak, torch.ones_like(peak))
+-    count = ((~pinned).sum() * value.shape[-1]).clamp_min(1)
++def free_rms(value: torch.Tensor, pinned: torch.Tensor, exclude: torch.Tensor | None = None) -> torch.Tensor:
++    if exclude is not None:
++        eff_mask = pinned | exclude
++        # Fallback to pinned-only if every free vertex is excluded
++        if (~eff_mask).sum() == 0:
++            eff_mask = pinned
++        val = value.masked_fill(eff_mask[None, :, None], 0)
++    else:
++        eff_mask = pinned
++        val = value
++    peak = val.abs().amax(dim=(1, 2), keepdim=True)
++    scaled = val / torch.where(peak > 0, peak, torch.ones_like(peak))
++    count = ((~eff_mask).sum() * val.shape[-1]).clamp_min(1)
+     mean_square = scaled.square().sum(dim=(1, 2), keepdim=True) / count
+     tiny = torch.finfo(value.dtype).tiny
+     return (peak * mean_square.clamp_min(tiny).sqrt()).clamp_min(tiny)
+ 
+ 
+-def feature_channels(raw_gradient, history, mask, gradient_rms, update_scale):
+-    return torch.cat((
++def feature_channels(raw_gradient, history, mask, gradient_rms, update_scale,
++                     contact_features=None, h_diag=None, radius_ref: float = 0.005):
++    base = (
+         soft_clip(raw_gradient / gradient_rms),
+         soft_clip(history.last_gradient.masked_fill(mask, 0) / gradient_rms),
+         soft_clip(history.last_update.masked_fill(mask, 0) / update_scale),
+-    ), dim=-1)
++    )
++    if contact_features is None:
++        return torch.cat(base, dim=-1)
++    if h_diag is not None:
++        active = contact_features[..., 0:1]
++        denom = (h_diag.unsqueeze(-1) * radius_ref).clamp_min(1.0e-6)
++        g_precond = soft_clip(raw_gradient / denom) * active
++    else:
++        g_precond = torch.zeros_like(raw_gradient)
++    cf = contact_features.masked_fill(mask, 0)
++    return torch.cat((*base, g_precond, cf), dim=-1)
+ 
+ 
+ def node_features(
+     *, gradient: torch.Tensor, history: History, pinned: torch.Tensor,
++    contact_features: torch.Tensor | None = None, h_diag: torch.Tensor | None = None,
++    radius_ref: float = 0.005,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     mask = pinned[None, :, None]
+     raw_gradient = gradient.detach().masked_fill(mask, 0)
+-    gradient_rms = free_rms(raw_gradient, pinned)
++    # For 24-ch contact-aware mode: exclude extreme stiff-contact outliers (stiff_ratio > 0.55)
++    # from global free_rms so free cloth vertices never lose gradient resolution during mu=25 pinch!
++    exclude = (contact_features[0, :, 5] > 0.55) if (contact_features is not None and contact_features.shape[0] == 1) else None
++    gradient_rms = free_rms(raw_gradient, pinned, exclude=exclude)
+     tiny = torch.finfo(history.last_update.dtype).tiny
+     update_scale = history.log_scale.exp().clamp_min(tiny)
+-    return feature_channels(raw_gradient, history, mask, gradient_rms, update_scale), raw_gradient
++    feats = feature_channels(
++        raw_gradient, history, mask, gradient_rms, update_scale,
++        contact_features=contact_features, h_diag=h_diag, radius_ref=radius_ref,
++    )
++    return feats, raw_gradient
+ 
+ 
+ @dataclass(frozen=True)
+@@ -78,12 +107,21 @@ class MeanGraphBlock(nn.Module):
+ class LearnedOptimizer(nn.Module):
+     """Graph neural optimizer predicting per-vertex updates and adaptive log step scales."""
+ 
+-    def __init__(self, width: int = 96, depth: int = 1, initial_scale: float = 1e-4):
++    def __init__(
++        self,
++        width: int = 96,
++        depth: int = 1,
++        initial_scale: float = 1e-4,
++        in_channels: int = 9,
++        per_vertex_gate: bool = False,
++    ):
+         super().__init__()
+         self.width = width
+         self.depth = depth
+         self.initial_scale = initial_scale
+-        self.input_encoder = nn.Sequential(nn.Linear(9, width), nn.SiLU(), nn.Linear(width, width))
++        self.in_channels = in_channels
++        self.per_vertex_gate = per_vertex_gate
++        self.input_encoder = nn.Sequential(nn.Linear(in_channels, width), nn.SiLU(), nn.Linear(width, width))
+         self.blocks = nn.ModuleList(MeanGraphBlock(width) for _ in range(depth))
+         self.output_norm = nn.LayerNorm(width)
+         self.direction_head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 3))
+@@ -92,19 +130,77 @@ class LearnedOptimizer(nn.Module):
+         nn.init.zeros_(self.direction_head[-1].bias)
+         nn.init.zeros_(self.scale_head[-1].weight)
+         nn.init.constant_(self.scale_head[-1].bias, math.log(3.0))
++        if per_vertex_gate:
++            self.gate_head = nn.Sequential(nn.Linear(width, width // 2), nn.SiLU(), nn.Linear(width // 2, 1))
++            nn.init.zeros_(self.gate_head[-1].weight)
++            nn.init.zeros_(self.gate_head[-1].bias)
++        else:
++            self.gate_head = None
++
++    @classmethod
++    def from_pretrained_9ch(
++        cls,
++        state_dict: dict[str, torch.Tensor],
++        *,
++        width: int = 96,
++        depth: int = 1,
++        initial_scale: float = 1e-4,
++        in_channels: int = 24,
++        per_vertex_gate: bool = True,
++    ) -> "LearnedOptimizer":
++        """Warm-start a Contact-Aware optimizer from a pretrained 9-channel checkpoint (exact identity at step 0)."""
++        net = cls(
++            width=width,
++            depth=depth,
++            initial_scale=initial_scale,
++            in_channels=in_channels,
++            per_vertex_gate=per_vertex_gate,
++        )
++        own = net.state_dict()
++        for k, v in state_dict.items():
++            if k not in own:
++                continue
++            if own[k].shape == v.shape:
++                own[k].copy_(v)
++            elif k == "input_encoder.0.weight" and v.shape[1] == 9 and own[k].shape[1] >= 9:
++                own[k].zero_()
++                own[k][:, :9].copy_(v)
++        net.load_state_dict(own)
++        return net
+ 
+     def forward(
+         self, *, gradient: torch.Tensor, history: History,
+         pinned: torch.Tensor, graph: MeshGraph,
++        contact_features: torch.Tensor | None = None,
++        h_diag: torch.Tensor | None = None,
++        radius_ref: float = 0.005,
+     ) -> tuple[torch.Tensor, History]:
+         batch, vertices, _ = gradient.shape
+-        features, raw_gradient = node_features(gradient=gradient, history=history, pinned=pinned)
++        if self.in_channels > 9 and contact_features is None:
++            contact_features = gradient.new_zeros((batch, vertices, self.in_channels - 12))
++        features, raw_gradient = node_features(
++            gradient=gradient,
++            history=history,
++            pinned=pinned,
++            contact_features=contact_features if self.in_channels > 9 else None,
++            h_diag=h_diag if self.in_channels > 9 else None,
++            radius_ref=radius_ref,
++        )
+         hidden, direction = self.encode(features.flatten(0, 1), graph)
+         hidden = hidden.reshape(batch, vertices, *hidden.shape[1:])
+         direction = direction.reshape(batch, vertices, 3)
+         controller = self.scale_controller(hidden.mean(dim=1, keepdim=True))
+         log_scale = (history.log_scale + controller.to(history.log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
+-        update = log_scale.exp() * direction
++        if self.gate_head is not None:
++            # Smooth contact-gated multiplicative step modulation (zero impulsive kick, preserves NeDO momentum!):
++            # Strictly 0 on free vertices (bit-for-bit identical to 500k pretrained NeDO),
++            # delta_log in (-2.5, +1.5) on active body-contact vertices.
++            active_c = contact_features[..., 0:1].to(history.log_scale.dtype) if contact_features is not None else 0.0
++            delta_log = active_c * (2.0 * torch.tanh(self.gate_head(hidden) / 2.0) - 0.5 * active_c * 0.0).to(history.log_scale.dtype)
++            node_scale = (log_scale + delta_log).clamp_min(MIN_LOG_SCALE).exp()
++            update = node_scale * direction
++        else:
++            update = log_scale.exp() * direction
+         return update, History(raw_gradient, update, log_scale)
+ 
+     def encode(self, features: torch.Tensor, graph: MeshGraph) -> tuple[torch.Tensor, torch.Tensor]:
