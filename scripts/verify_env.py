@@ -53,8 +53,8 @@ def main() -> int:
     print(f"      GPU: {torch.cuda.get_device_name(0)}")
 
     print("[4/5] Checking modified NeDO core kernels & XHand kinematics...")
-    from nedo.collision.body import BodyContactQuery, _grouped_topk_contacts, _body_ccd_truncate_kernel  # noqa: F401
-    from nedo.energy.kernels import mark_hand_pinch_zone, cloth_vt_gradient_pinch, vertex_gradient_contact_features  # noqa: F401
+    from nedo.collision.body import BodyContactQuery, _grouped_topk_contacts, _body_ccd_truncate_kernel, _detect_reverse_vt_pairs  # noqa: F401
+    from nedo.energy.kernels import mark_hand_pinch_zone, cloth_vt_gradient_pinch, vertex_gradient_contact_features, reverse_body_vt_gradient  # noqa: F401
     from contact_aware_nedo import PureContactAwareNeDOSolver, load_nedo_network  # noqa: F401
     from xhand_kinematics import XHandModel
 

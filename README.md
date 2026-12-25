@@ -1,4 +1,4 @@
-# NeDO 深度改进版自包含复现包（Stage 25 Champion Bundle）
+# NeDO 深度改进版自包含复现包（Stage 25–26 Champion Bundle）
 
 本复现包完整打包了我们在原版 **Neural Deformable Optimizer (NeDO)**（Zhou et al., 2026）基础上实现的全部底层引擎改造、算法升级、最小自包含资产与一键复现脚本，**零本机硬编码路径**，可在任意配备 NVIDIA CUDA GPU（推荐 RTX 3090 / 4090 / A100 / Blackwell）的 Linux 机器上离线复现全部核心指标。
 
@@ -22,6 +22,7 @@ nedo-repro-bundle/
 │   ├── verify_env.py                      # 10 秒环境/GPU/资产/内核自检
 │   ├── reproduce_max_layers.sh            # 复现 2–18 层多层布料极限抓举
 │   ├── reproduce_10_garments.sh           # 复现 6 大品类 × 10 件真实衣物零调参回归
+│   ├── reproduce_cone_tips.sh             # 复现 9 圆锥尖顶下落 1-way vs 2-way BV-CF 零刺穿对照
 │   └── reproduce_multiphysics.sh          # 复现统一刚柔耦合 / 密封气囊 / 100:1 AVBD
 ├── nedo-core/                             # 修改后的完整 NeDO 核心库（含 2026-12-05.pt）
 │   └── nedo/{collision/body.py, energy/kernels.py, nn/network.py, nn/fused.py, ...}
@@ -31,6 +32,7 @@ nedo-repro-bundle/
 │   ├── run_gam_nedo_xhand_fold.py         # GAM 关键点 + P0 双向导纳 + 68° 平行对夹折叠主入口
 │   ├── bench_multi_garment_fold.py        # 10 件跨 6 大品类批量回归基准
 │   ├── bench_max_layers_pinch.py          # 2–20 层多层布料极限抓举基准
+│   ├── bench_cloth_cone_tips.py           # 3×3 九圆锥尖顶下落与双向 BV-CF 零刺穿基准
 │   ├── xhand_kinematics.py                # 12-DOF XHand 水密外扩凸包 + P1 绞盘卷曲 + GPU FK
 │   ├── unified_nedo.py / rigid_body.py / nedo_contact_vcycle.py
 │   ├── checkpoints/nedo_contact_aware_v6.pt
@@ -105,6 +107,14 @@ bash scripts/reproduce_multiphysics.sh
 - **统一刚柔布三合一（`run_unified_multiphysics.py`）**：单 GNN + 单次 CUDA Graph，~`458 Hz`，自由刚体稳态形变误差 `0.27 mm`。
 - **密封充气袋 + 软体 Bunny（`run_sealed_airbag_bunny.py`）**：实时散度定理内压（`+1.3 Pa → +24.1 Pa`），零穿袋，~`214 Hz`。
 - **100:1 大质量比 AVBD-NeDO（`run_avbd_nedo_demo.py`）**：~`177 Hz`，刚柔峰值穿透 `~0.22 mm`，零翻转。
+
+### 实验 D：3×3 九圆锥尖顶布料下落与双向 `BV–CF` 零刺穿对照（Stage 26）
+```bash
+bash scripts/reproduce_cone_tips.sh
+```
+**预期基线**（57×57 布料，3×3 水密圆锥半顶角 `8.3° / 13.1° / 19.1°`）：
+- **旧单向 `CV–BF`**：顶点穿锥 `0.00 mm`，但 8/9–9/9 圆锥尖顶从三角形内部捅穿 **`18.39–27.88 mm`**；
+- **新双向 `+BV–CF`（`reverse_body_vt=True`）**：常规 200Hz、高空 300Hz+CCD 及低阻尼 `2.4 m/s` 高速砸尖全工况均达 **`0.00 mm (0/9)` 绝对零刺穿**，`Jitter` 最低 **`0.0002 mm`**，`206–246 FPS`（全程单次 CUDA Graph 内）。
 
 ### 可选：Isaac Sim RTX + DLSS 离线光追渲染
 若目标机器已安装 NVIDIA Isaac Sim（如 `ISAAC_PYTHON=/path/to/isaac/bin/python`）：

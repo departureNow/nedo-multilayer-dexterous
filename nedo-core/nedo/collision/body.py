@@ -325,6 +325,181 @@ def _grouped_topk_contacts(
 
 
 @wp.kernel(module="unique", module_options={"enable_backward": False})
+def _reset_vec3_array(arr: wp.array[wp.vec3]):
+    arr[wp.tid()] = wp.vec3(0.0)
+
+
+@wp.kernel(module="unique", module_options={"enable_backward": False})
+def _accum_body_vert_normals(
+    body_pts: wp.array[wp.vec3],
+    faces: wp.array2d[wp.int32],
+    out_normals: wp.array[wp.vec3],
+):
+    """Angle-weighted pseudo-normal accumulation per rigid-body vertex (Baerentzen & Aanaes 2005)."""
+    f = wp.tid()
+    i0, i1, i2 = faces[f, 0], faces[f, 1], faces[f, 2]
+    p0, p1, p2 = body_pts[i0], body_pts[i1], body_pts[i2]
+    e01 = p1 - p0
+    e02 = p2 - p0
+    e12 = p2 - p1
+    cross = wp.cross(e01, e02)
+    area2 = wp.length(cross)
+    if area2 < 1.0e-12:
+        return
+    nf = cross / area2
+    l01 = wp.max(wp.length(e01), 1.0e-9)
+    l02 = wp.max(wp.length(e02), 1.0e-9)
+    l12 = wp.max(wp.length(e12), 1.0e-9)
+    a0 = wp.acos(wp.clamp(wp.dot(e01, e02) / (l01 * l02), -1.0, 1.0))
+    a1 = wp.acos(wp.clamp(wp.dot(-e01, e12) / (l01 * l12), -1.0, 1.0))
+    a2 = wp.acos(wp.clamp(wp.dot(-e02, -e12) / (l02 * l12), -1.0, 1.0))
+    wp.atomic_add(out_normals, i0, a0 * nf)
+    wp.atomic_add(out_normals, i1, a1 * nf)
+    wp.atomic_add(out_normals, i2, a2 * nf)
+
+
+@wp.kernel(module="unique", module_options={"enable_backward": False})
+def _normalize_body_vert_normals(normals: wp.array[wp.vec3]):
+    i = wp.tid()
+    n = normals[i]
+    l = wp.length(n)
+    if l > 1.0e-9:
+        normals[i] = n / l
+    else:
+        normals[i] = wp.vec3(0.0, 1.0, 0.0)
+
+
+@wp.kernel(module="unique", module_options={"enable_backward": False})
+def _detect_reverse_vt_pairs(
+    body_next: wp.array[wp.vec3],
+    face_spheres: wp.array[wp.vec4],
+    sub_lo: wp.array2d[float],
+    sub_hi: wp.array2d[float],
+    rev_sub_offsets: wp.array[wp.int32],
+    rev_v_ids: wp.array[wp.int32],
+    sub_start: int,
+    sub_end: int,
+    query_radius: float,
+    max_pairs: int,
+    out_rev_idx: wp.array[wp.int32],
+    out_face_id: wp.array[wp.int32],
+    out_count: wp.array[wp.int32],
+):
+    """GPU broad-phase for Reverse Body-Vertex vs Cloth-Face (BV-CF) contacts.
+    Uses per-hull AABB rejection + cloth face bounding spheres; writes into static buffers for CUDA Graph.
+    """
+    f = wp.tid()
+    fs = face_spheres[f]
+    fc = wp.vec3(fs[0], fs[1], fs[2])
+    r_lim = fs[3] + query_radius
+    r_lim2 = r_lim * r_lim
+    for m in range(sub_start, sub_end):
+        if _outside_bounds(fc, sub_lo, sub_hi, m, r_lim):
+            continue
+        k0 = rev_sub_offsets[m]
+        k1 = rev_sub_offsets[m + 1]
+        for k in range(k0, k1):
+            bv = rev_v_ids[k]
+            d = body_next[bv] - fc
+            if wp.dot(d, d) <= r_lim2:
+                slot = wp.atomic_add(out_count, 0, 1)
+                if slot < max_pairs:
+                    out_rev_idx[slot] = k
+                    out_face_id[slot] = f
+
+
+@wp.kernel(module="unique", module_options={"enable_backward": False})
+def _update_body_edges_kernel(
+    body_next: wp.array[wp.vec3],
+    edge_quads: wp.array2d[wp.int32],
+    cos_thresh: float,
+    out_normals: wp.array[wp.vec3],
+    out_spheres: wp.array[wp.vec4],
+    out_sharp: wp.array[wp.int32],
+):
+    """Compute outward edge pseudo-normal, bounding sphere, and sharp-edge flag per rigid-body edge.
+    edge_quads[k] = (v0, v1, opp0, opp1) where (v0, v1, opp0) and (v1, v0, opp1) are the two outward-wound adjacent faces.
+    Automatically rejects coplanar triangulation diagonals (cos(n1, n2) >= cos_thresh).
+    """
+    k = wp.tid()
+    v0 = edge_quads[k, 0]
+    v1 = edge_quads[k, 1]
+    o0 = edge_quads[k, 2]
+    o1 = edge_quads[k, 3]
+    p0 = body_next[v0]
+    p1 = body_next[v1]
+    mid = 0.5 * (p0 + p1)
+    rad = 0.5 * wp.length(p1 - p0)
+    out_spheres[k] = wp.vec4(mid[0], mid[1], mid[2], rad)
+
+    e = p1 - p0
+    n1 = wp.cross(e, body_next[o0] - p0)
+    l1 = wp.length(n1)
+    if l1 > 1.0e-12:
+        n1 = n1 / l1
+    else:
+        n1 = wp.vec3(0.0, 1.0, 0.0)
+
+    if o1 >= 0:
+        n2 = wp.cross(body_next[o1] - p0, e)
+        l2 = wp.length(n2)
+        if l2 > 1.0e-12:
+            n2 = n2 / l2
+        else:
+            n2 = n1
+        cos_a = wp.dot(n1, n2)
+        nsum = n1 + n2
+        ls = wp.length(nsum)
+        out_normals[k] = (nsum / ls) if ls > 1.0e-9 else n1
+        # Keep convex/sharp dihedral edges (cos_a < cos_thresh), skip flat triangulation diagonals!
+        out_sharp[k] = 1 if cos_a < cos_thresh else 0
+    else:
+        out_normals[k] = n1
+        out_sharp[k] = 1
+
+
+@wp.kernel(module="unique", module_options={"enable_backward": False})
+def _detect_reverse_ee_pairs(
+    edge_spheres_cloth: wp.array[wp.vec4],
+    sub_lo: wp.array2d[float],
+    sub_hi: wp.array2d[float],
+    rev_e_sub_offsets: wp.array[wp.int32],
+    rev_e_spheres: wp.array[wp.vec4],
+    rev_e_sharp: wp.array[wp.int32],
+    sub_start: int,
+    sub_end: int,
+    query_radius: float,
+    max_pairs: int,
+    out_rev_e_idx: wp.array[wp.int32],
+    out_cloth_e_id: wp.array[wp.int32],
+    out_count: wp.array[wp.int32],
+):
+    """GPU broad-phase for Reverse Body-Edge vs Cloth-Edge (BE-CE) contacts (CUDA-Graph static buffers)."""
+    ce = wp.tid()
+    cs = edge_spheres_cloth[ce]
+    cc = wp.vec3(cs[0], cs[1], cs[2])
+    rc = cs[3] + query_radius
+    for m in range(sub_start, sub_end):
+        if _outside_bounds(cc, sub_lo, sub_hi, m, rc):
+            continue
+        k0 = rev_e_sub_offsets[m]
+        k1 = rev_e_sub_offsets[m + 1]
+        for k in range(k0, k1):
+            if rev_e_sharp[k] == 0:
+                continue
+            bs = rev_e_spheres[k]
+            dx = bs[0] - cs[0]
+            dy = bs[1] - cs[1]
+            dz = bs[2] - cs[2]
+            r_lim = bs[3] + rc
+            if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
+                slot = wp.atomic_add(out_count, 0, 1)
+                if slot < max_pairs:
+                    out_rev_e_idx[slot] = k
+                    out_cloth_e_id[slot] = ce
+
+
+@wp.kernel(module="unique", module_options={"enable_backward": False})
 def _body_ccd_truncate_kernel(
     current: wp.array[wp.vec3],
     proposed: wp.array[wp.vec3],
@@ -549,6 +724,97 @@ class BodyContactQuery:
         self._group_bounds_lo_wp = from_torch(self._group_bounds_lo)
         self._group_bounds_hi_wp = from_torch(self._group_bounds_hi)
 
+        # Reverse Body-Vertex vs Cloth-Face (BV-CF) static metadata
+        rev_v_ids = []
+        rev_v_sub = []
+        rev_v_slot = []
+        rev_sub_offsets = [0]
+        # Map each sub-component index -> first contact slot index in its group (for body_mu lookup)
+        sub_to_slot = [0] * len(self.sub_components)
+        for g_idx in range(len(self.components)):
+            s_slot = self._slot_offsets_list[g_idx]
+            for m in range(self._group_offsets_list[g_idx], self._group_offsets_list[g_idx + 1]):
+                sub_to_slot[m] = s_slot
+        for idx, part in enumerate(self.sub_components):
+            verts = part.unique().to(torch.int32)
+            rev_v_ids.append(verts)
+            rev_v_sub.append(torch.full_like(verts, idx))
+            rev_v_slot.append(torch.full_like(verts, sub_to_slot[idx]))
+            rev_sub_offsets.append(rev_sub_offsets[-1] + len(verts))
+        self._rev_v_ids = torch.cat(rev_v_ids).contiguous()
+        self._rev_v_sub = torch.cat(rev_v_sub).contiguous()
+        self._rev_v_slot = torch.cat(rev_v_slot).contiguous()
+        self._rev_sub_offsets = torch.tensor(rev_sub_offsets, dtype=torch.int32, device=device)
+        self._rev_v_ids_wp = from_torch(self._rev_v_ids)
+        self._rev_v_sub_wp = from_torch(self._rev_v_sub)
+        self._rev_v_slot_wp = from_torch(self._rev_v_slot)
+        self._rev_sub_offsets_wp = from_torch(self._rev_sub_offsets)
+        self._rev_v_normals = None
+        self._rev_v_normals_wp = None
+        self._rev_normals_ready = False
+        # Exclude analytic ground plane (sub 0) from reverse BV-CF when analytic_ground_y is active
+        self._rev_sub_start = 1 if (self.analytic_ground_y is not None and len(self.sub_components) > 1) else 0
+        self._rev_active_faces = (
+            torch.cat(self.sub_components[self._rev_sub_start:], dim=0).contiguous()
+            if self._rev_sub_start < len(self.sub_components)
+            else self.faces[:0].contiguous()
+        )
+        self._rev_active_faces_wp = from_torch(self._rev_active_faces)
+
+        # Reverse Body-Edge vs Cloth-Edge (BE-CE) static edge topology: (v0, v1, opp0, opp1) per sub-hull
+        rev_e_quads = []
+        rev_e_sub = []
+        rev_e_slot = []
+        rev_e_sub_offsets = [0]
+        for idx, part in enumerate(self.sub_components):
+            if idx < self._rev_sub_start:
+                rev_e_sub_offsets.append(rev_e_sub_offsets[-1])
+                continue
+            f_cpu = part.detach().cpu().numpy()
+            edge_map: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
+            for tri in f_cpu:
+                a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+                for u, v, opp in ((a, b, c), (b, c, a), (c, a, b)):
+                    key = (u, v) if u < v else (v, u)
+                    edge_map.setdefault(key, []).append((u, v, opp))
+            for key, inc in edge_map.items():
+                u0, v0, opp0 = inc[0]
+                opp1 = -1
+                if len(inc) >= 2:
+                    # Find adjacent face with opposite winding
+                    for u1, v1, o1 in inc[1:]:
+                        if u1 == v0 and v1 == u0:
+                            opp1 = o1
+                            break
+                    if opp1 == -1:
+                        opp1 = inc[1][2]
+                rev_e_quads.append((u0, v0, opp0, opp1))
+                rev_e_sub.append(idx)
+                rev_e_slot.append(sub_to_slot[idx])
+            rev_e_sub_offsets.append(len(rev_e_quads))
+
+        if rev_e_quads:
+            self._rev_e_quads = torch.tensor(rev_e_quads, dtype=torch.int32, device=device)
+            self._rev_e_sub = torch.tensor(rev_e_sub, dtype=torch.int32, device=device)
+            self._rev_e_slot = torch.tensor(rev_e_slot, dtype=torch.int32, device=device)
+        else:
+            self._rev_e_quads = torch.empty((0, 4), dtype=torch.int32, device=device)
+            self._rev_e_sub = torch.empty(0, dtype=torch.int32, device=device)
+            self._rev_e_slot = torch.empty(0, dtype=torch.int32, device=device)
+        self._rev_e_sub_offsets = torch.tensor(rev_e_sub_offsets, dtype=torch.int32, device=device)
+        self._rev_e_quads_wp = from_torch(self._rev_e_quads)
+        self._rev_e_sub_wp = from_torch(self._rev_e_sub)
+        self._rev_e_slot_wp = from_torch(self._rev_e_slot)
+        self._rev_e_sub_offsets_wp = from_torch(self._rev_e_sub_offsets)
+        self._rev_e_normals = None
+        self._rev_e_normals_wp = None
+        self._rev_e_spheres = None
+        self._rev_e_spheres_wp = None
+        self._rev_e_sharp = None
+        self._rev_e_sharp_wp = None
+        self._rev_edges_ready = False
+        self._rev_edges_cos_thresh = None
+
     def _update_bounds(self, points_wp, device):
         self.launcher.launch(_reset_bounds, len(self.sub_components),
                              inputs=[self._bounds_lo_wp, self._bounds_hi_wp], device=device)
@@ -736,3 +1002,148 @@ class BodyContactQuery:
                 device=dev,
             )
         return out
+
+    @torch.no_grad()
+    def update_reverse_normals(self, body_next: torch.Tensor, *, force: bool = False):
+        """Compute angle-weighted outward pseudo-normals for all non-ground rigid-body vertices."""
+        dev = device_from_torch(body_next.device)
+        if self._rev_v_normals is None or self._rev_v_normals.shape[0] != body_next.shape[0]:
+            self._rev_v_normals = torch.empty_like(body_next)
+            self._rev_v_normals_wp = from_torch(self._rev_v_normals, dtype=wp.vec3)
+            self._rev_normals_ready = False
+        all_static = all(m in self.static_sub_components for m in range(self._rev_sub_start, len(self.sub_components)))
+        if self._rev_normals_ready and all_static and not force:
+            return
+        if len(self._rev_active_faces) == 0:
+            self._rev_v_normals.zero_()
+            self._rev_normals_ready = True
+            return
+        with wp.ScopedStream(warp_stream(body_next.device), sync_enter=False, sync_exit=False):
+            self.launcher.launch(_reset_vec3_array, body_next.shape[0], inputs=[self._rev_v_normals_wp], device=dev)
+            self.launcher.launch(
+                _accum_body_vert_normals,
+                len(self._rev_active_faces),
+                inputs=[(body_next, wp.vec3), self._rev_active_faces_wp, self._rev_v_normals_wp],
+                device=dev,
+            )
+            self.launcher.launch(_normalize_body_vert_normals, body_next.shape[0], inputs=[self._rev_v_normals_wp], device=dev)
+        self._rev_normals_ready = True
+
+    @torch.no_grad()
+    def detect_reverse_vt(
+        self,
+        body_next: torch.Tensor,
+        face_spheres_wp,
+        n_cloth_faces: int,
+        query_radius: float,
+        out_rev_idx: torch.Tensor,
+        out_face_id: torch.Tensor,
+        out_count: torch.Tensor,
+    ):
+        """GPU broad-phase detecting candidate (body_vertex, cloth_face) pairs into static buffers."""
+        self.update_reverse_normals(body_next)
+        out_count.zero_()
+        if self._rev_sub_start >= len(self.sub_components) or n_cloth_faces == 0:
+            return
+        dev = device_from_torch(body_next.device)
+        with wp.ScopedStream(warp_stream(body_next.device), sync_enter=False, sync_exit=False):
+            self.launcher.launch(
+                _detect_reverse_vt_pairs,
+                n_cloth_faces,
+                inputs=[
+                    (body_next, wp.vec3),
+                    face_spheres_wp,
+                    self._bounds_lo_wp,
+                    self._bounds_hi_wp,
+                    self._rev_sub_offsets_wp,
+                    self._rev_v_ids_wp,
+                    int(self._rev_sub_start),
+                    int(len(self.sub_components)),
+                    float(query_radius),
+                    int(out_rev_idx.shape[0]),
+                    out_rev_idx,
+                    out_face_id,
+                    out_count,
+                ],
+                device=dev,
+            )
+
+    @torch.no_grad()
+    def update_reverse_edges(self, body_next: torch.Tensor, *, sharp_deg: float = 15.0, force: bool = False):
+        """Compute outward edge pseudo-normals, bounding spheres, and sharp-edge flags."""
+        import math
+        n_edges = len(self._rev_e_quads)
+        cos_thresh = math.cos(math.radians(float(sharp_deg)))
+        dev = device_from_torch(body_next.device)
+        if self._rev_e_normals is None:
+            self._rev_e_normals = torch.empty((n_edges, 3), dtype=torch.float32, device=body_next.device)
+            self._rev_e_spheres = torch.empty((n_edges, 4), dtype=torch.float32, device=body_next.device)
+            self._rev_e_sharp = torch.zeros(n_edges, dtype=torch.int32, device=body_next.device)
+            self._rev_e_normals_wp = from_torch(self._rev_e_normals, dtype=wp.vec3)
+            self._rev_e_spheres_wp = from_torch(self._rev_e_spheres, dtype=wp.vec4)
+            self._rev_e_sharp_wp = from_torch(self._rev_e_sharp)
+            self._rev_edges_ready = False
+        all_static = all(m in self.static_sub_components for m in range(self._rev_sub_start, len(self.sub_components)))
+        if self._rev_edges_ready and all_static and (self._rev_edges_cos_thresh == cos_thresh) and not force:
+            return
+        if n_edges == 0:
+            self._rev_edges_ready = True
+            self._rev_edges_cos_thresh = cos_thresh
+            return
+        with wp.ScopedStream(warp_stream(body_next.device), sync_enter=False, sync_exit=False):
+            self.launcher.launch(
+                _update_body_edges_kernel,
+                n_edges,
+                inputs=[
+                    (body_next, wp.vec3),
+                    self._rev_e_quads_wp,
+                    float(cos_thresh),
+                    self._rev_e_normals_wp,
+                    self._rev_e_spheres_wp,
+                    self._rev_e_sharp_wp,
+                ],
+                device=dev,
+            )
+        self._rev_edges_ready = True
+        self._rev_edges_cos_thresh = cos_thresh
+
+    @torch.no_grad()
+    def detect_reverse_ee(
+        self,
+        body_next: torch.Tensor,
+        edge_spheres_wp,
+        n_cloth_edges: int,
+        query_radius: float,
+        out_rev_e_idx: torch.Tensor,
+        out_cloth_e_id: torch.Tensor,
+        out_count: torch.Tensor,
+        *,
+        sharp_deg: float = 15.0,
+    ):
+        """GPU broad-phase detecting candidate (sharp_body_edge, cloth_edge) pairs into static buffers."""
+        self.update_reverse_edges(body_next, sharp_deg=sharp_deg)
+        out_count.zero_()
+        if self._rev_sub_start >= len(self.sub_components) or n_cloth_edges == 0 or len(self._rev_e_quads) == 0:
+            return
+        dev = device_from_torch(body_next.device)
+        with wp.ScopedStream(warp_stream(body_next.device), sync_enter=False, sync_exit=False):
+            self.launcher.launch(
+                _detect_reverse_ee_pairs,
+                n_cloth_edges,
+                inputs=[
+                    edge_spheres_wp,
+                    self._bounds_lo_wp,
+                    self._bounds_hi_wp,
+                    self._rev_e_sub_offsets_wp,
+                    self._rev_e_spheres_wp,
+                    self._rev_e_sharp_wp,
+                    int(self._rev_sub_start),
+                    int(len(self.sub_components)),
+                    float(query_radius),
+                    int(out_rev_e_idx.shape[0]),
+                    out_rev_e_idx,
+                    out_cloth_e_id,
+                    out_count,
+                ],
+                device=dev,
+            )

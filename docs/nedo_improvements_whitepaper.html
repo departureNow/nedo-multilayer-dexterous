@@ -111,7 +111,7 @@
   <header class="border-b border-[var(--border)] bg-[var(--card)]">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
       <div class="flex flex-wrap items-center gap-2 mb-3">
-        <span class="badge-pill text-[var(--primary)] border-[var(--primary)]">Technical Whitepaper · Stage 1–25</span>
+        <span class="badge-pill text-[var(--primary)] border-[var(--primary)]">Technical Whitepaper · Stage 1–26</span>
         <span class="badge-pill">100% 纯 NeDO 物理内核</span>
         <span class="badge-pill">零顶点绑定 · 零外部 XPBD</span>
         <span class="badge-pill">原生 MathML 完整公式推导</span>
@@ -262,8 +262,8 @@
               <tr data-cat="collision" class="hover:bg-[var(--content)]">
                 <td class="py-3 px-3 font-semibold text-[var(--foreground)]">① 刚体碰撞几何<br/><span class="text-xs font-normal text-[var(--muted-foreground)]">body.py</span></td>
                 <td class="py-3 px-3 text-[var(--muted-foreground)]">非水密减面 STL 或合并重叠连杆进单 <span class="code-chip">wp.Mesh</span>，触发 <span class="code-chip">sign_parity</span> 偶数穿越反向吸力黑洞；1 槽规约引发指缝乒乓夹陷；步内接触平面冻结且无刚柔 CCD。</td>
-                <td class="py-3 px-3 text-[var(--foreground)]">27 个独立水密外扩单凸包 BVH + 5 粗组 AABB 剔除 + 寄存器 <strong>7 槽 Top-K</strong> 同步平面 + 解析桌面 + 迭代内重查 + GPU TOI/射线 CCD。</td>
-                <td class="py-3 px-3 font-mono text-xs text-[var(--success)]">Phase 2 释放吸力<br/>438.9 N → 0.0 N<br/>VisPen 降至 0–2v</td>
+                <td class="py-3 px-3 text-[var(--foreground)]">27 个独立水密外扩单凸包 BVH + 5 粗组 AABB 剔除 + 寄存器 <strong>7 槽 Top-K</strong> + 解析桌面 + GPU CCD + <strong>双向反向 BV-CF 尖顶防刺穿核</strong>。</td>
+                <td class="py-3 px-3 font-mono text-xs text-[var(--success)]">释放吸力 438.9→0.0N<br/>9圆锥刺穿 27.9→0.00mm<br/>VisPen 降至 0–2v</td>
               </tr>
               <tr data-cat="physics" class="hover:bg-[var(--content)]">
                 <td class="py-3 px-3 font-semibold text-[var(--foreground)]">② 摩擦与网络核<br/><span class="text-xs font-normal text-[var(--muted-foreground)]">kernels.py / network.py</span></td>
@@ -651,6 +651,45 @@
             </div>
             <span class="eq-num">(7)</span>
           </div>
+
+          <h3 class="text-base font-semibold text-[var(--foreground)] pt-2">2.3 双向刚柔接触：反向 <span class="code-chip">Body-Vertex vs Cloth-Face (BV–CF)</span> 尖顶零刺穿核（Stage 26）</h3>
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            原版单向 <span class="code-chip">Cloth-Vertex vs Body-Face</span> 对曲率半径远小于布料边长的尖锐物体（如半顶角 <math><msup><mn>8.3</mn><mo>∘</mo></msup></math> 的圆锥尖顶）存在几何拓扑盲区：即便 3 个布料顶点全部位于刚体外部（<math><mtext>VertPen</mtext><mo>=</mo><mn>0.00</mn><mtext> mm</mtext></math>），尖顶仍会从三角形空隙捅穿 18–28 mm。我们在 <span class="code-chip">body.py</span> 与 <span class="code-chip">kernels.py</span> 中新增反向 <span class="code-chip">BV–CF</span> 核：先计算刚体顶点的<strong>角度加权单位外法向</strong> <math><msubsup><mi mathvariant="bold">n</mi><mi>b</mi><mtext>out</mtext></msubsup></math>，再求 <math><msub><mi mathvariant="bold">p</mi><mi>b</mi></msub></math> 在布料三角面 <math><mi>f</mi><mo>=</mo><mo>(</mo><mi>i</mi><mo>,</mo><mi>j</mi><mo>,</mo><mi>k</mi><mo>)</mo></math> 上的最近点 <math><mi mathvariant="bold">q</mi><mo>=</mo><msub><mo>∑</mo><mi>α</mi></msub><msub><mi>w</mi><mi>α</mi></msub><msub><mi mathvariant="bold">x</mi><mi>α</mi></msub></math>（<math><mi mathvariant="bold">s</mi><mo>=</mo><mi mathvariant="bold">q</mi><mo>−</mo><msub><mi mathvariant="bold">p</mi><mi>b</mi></msub><mo>,</mo><mspace width="0.2em"/><msub><mi>h</mi><mtext>out</mtext></msub><mo>=</mo><mi mathvariant="bold">s</mi><mo>⋅</mo><msubsup><mi mathvariant="bold">n</mi><mi>b</mi><mtext>out</mtext></msubsup></math>）：
+          </p>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <mo>(</mo><mi>g</mi><mo>,</mo><mspace width="0.2em"/><mi mathvariant="bold">n</mi><mo>)</mo>
+                <mo>=</mo>
+                <mrow><mo>{</mo><mtable columnalign="left left">
+                  <mtr><mtd><mo>(</mo><mo>‖</mo><mi mathvariant="bold">s</mi><mo>‖</mo><mo>,</mo><mspace width="0.2em"/><mfrac><mi mathvariant="bold">s</mi><mrow><mo>‖</mo><mi mathvariant="bold">s</mi><mo>‖</mo></mrow></mfrac><mo>)</mo></mtd><mtd><mo>,</mo><mspace width="0.4em"/><msub><mi>h</mi><mtext>out</mtext></msub><mo>≥</mo><mn>0</mn><mspace width="0.3em"/><mo>∧</mo><mspace width="0.3em"/><mo>‖</mo><mi mathvariant="bold">s</mi><mo>‖</mo><mo>&lt;</mo><msub><mi>r</mi><mi>b</mi></msub><mtext>（外侧接触壳）</mtext></mtd></mtr>
+                  <mtr><mtd><mo>(</mo><mo>max</mo><mo>(</mo><msub><mi>h</mi><mtext>out</mtext></msub><mo>,</mo><mo>−</mo><mn>2</mn><msub><mi>r</mi><mi>b</mi></msub><mo>)</mo><mo>,</mo><mspace width="0.2em"/><msubsup><mi mathvariant="bold">n</mi><mi>b</mi><mtext>out</mtext></msubsup><mo>)</mo></mtd><mtd><mo>,</mo><mspace width="0.4em"/><msub><mi>h</mi><mtext>out</mtext></msub><mo>&lt;</mo><mn>0</mn><mspace width="0.3em"/><mo>∧</mo><mspace width="0.3em"/><msub><mtext>sign</mtext><msub><mtext>BVH</mtext><mi>m</mi></msub></msub><mo>(</mo><mi mathvariant="bold">q</mi><mo>)</mo><mo>&lt;</mo><mn>0</mn><mtext>（水密单凸包精确内穿推出）</mtext></mtd></mtr>
+                  <mtr><mtd><mtext>跳过（0 推力）</mtext></mtd><mtd><mo>,</mo><mspace width="0.4em"/><mtext>其余（绝不误推侧面正常垂挂布料）</mtext></mtd></mtr>
+                </mtable></mrow>
+              </math>
+            </div>
+            <span class="eq-num">(7b)</span>
+          </div>
+
+          <div class="eq-block">
+            <div class="eq-math">
+              <math display="block">
+                <msub><mo>∇</mo><msub><mi mathvariant="bold">x</mi><mi>α</mi></msub></msub>
+                <mrow><mo>(</mo><msub><mi>ϕ</mi><mtext>BV-CF</mtext></msub><mo>+</mo><msub><mi>W</mi><mtext>BV-CF</mtext></msub><mo>)</mo></mrow>
+                <mo>=</mo>
+                <msub><mi>w</mi><mi>α</mi></msub>
+                <mrow><mo>(</mo><mo>−</mo><msub><mi>λ</mi><mi>n</mi></msub><mo>(</mo><mi>g</mi><mo>)</mo><mspace width="0.1em"/><mi mathvariant="bold">n</mi><mo>+</mo><msub><mo>∇</mo><mi mathvariant="bold">q</mi></msub><msub><mi>W</mi><mtext>fric</mtext></msub><mo>)</mo></mrow>
+                <mo>,</mo><mspace width="1.1em"/>
+                <mi>α</mi><mo>∈</mo><mo>{</mo><mi>i</mi><mo>,</mo><mi>j</mi><mo>,</mo><mi>k</mi><mo>}</mo>
+              </math>
+            </div>
+            <span class="eq-num">(7c)</span>
+          </div>
+
+          <p class="text-sm text-[var(--muted-foreground)] leading-relaxed">
+            由于梯度直接原子累加至原版 NeDO 增量势能总梯度 <math><mo>∇</mo><mi>Π</mi><mo>(</mo><mi mathvariant="bold">x</mi><mo>)</mo></math>，<strong>无需重训预训练网络</strong>即可在单次 CUDA Graph 内将 9 个锋利圆锥的尖顶刺穿从 <strong>27.88 mm (9/9) 彻底压至 0.00 mm (0/9)</strong>（206–246 FPS）。
+          </p>
         </div>
       </section>
 
@@ -1239,6 +1278,7 @@
           <div class="flex flex-wrap gap-1.5 text-xs" id="bench-tabs">
             <button data-tab="garments" class="tab-btn active px-3 py-1.5 rounded-lg border border-[var(--border)]">10/10 全品类回归</button>
             <button data-tab="layers" class="tab-btn px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)]">2–20 层极限压测</button>
+            <button data-tab="cones" class="tab-btn px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)]">9 圆锥零刺穿 (Stage 26)</button>
             <button data-tab="siggraph" class="tab-btn px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)]">SIGGRAPH 刚柔 &amp; 帕累托</button>
           </div>
         </div>
@@ -1303,6 +1343,84 @@
               <div class="text-lg font-bold text-[var(--success)] mt-1">最高拎起 17 层</div>
               <div class="text-[var(--muted-foreground)] mt-1">触及 XHand 夹口与 R_jaw=3.2cm 物理边界 · 27–29 sim-fps</div>
             </div>
+          </div>
+        </div>
+
+        <!-- TAB D: 9-Cone Sharp-Tip Drop (Stage 26) -->
+        <div id="tab-cones" class="hidden space-y-4">
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)] leading-relaxed">
+            3×3 共 9 个独立水密圆锥（中心极尖半顶角 <math><msup><mn>8.3</mn><mo>∘</mo></msup></math>、十字 <math><msup><mn>13.1</mn><mo>∘</mo></msup></math>、四角 <math><msup><mn>19.1</mn><mo>∘</mo></msup></math>），<span class="code-chip">57×57</span> 布料（3,249V / 6,272F，边长 1.0 cm）自由落体撞击（<span class="code-chip">bench_cloth_cone_tips.py</span>）：
+          </p>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)]">
+                  <th class="py-2 px-2.5">工况</th>
+                  <th class="py-2 px-2.5">碰撞模式</th>
+                  <th class="py-2 px-2.5 text-right">速度 (FPS)</th>
+                  <th class="py-2 px-2.5 text-right">顶点穿锥</th>
+                  <th class="py-2 px-2.5 text-right">尖顶刺穿面 (ApexPoke)</th>
+                  <th class="py-2 px-2.5 text-right">弹跳 / 拉伸</th>
+                  <th class="py-2 px-2.5 text-right">稳态抖动</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-[var(--border)] font-mono">
+                <tr class="hover:bg-[var(--content)]">
+                  <td class="py-2 px-2.5 font-sans font-semibold">B1 常规 200Hz (y0=0.34m)</td>
+                  <td class="py-2 px-2.5 text-[var(--muted-foreground)]">旧单向 CV–BF</td>
+                  <td class="py-2 px-2.5 text-right">304.1</td>
+                  <td class="py-2 px-2.5 text-right">0.00 mm</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--error)] font-semibold">18.39 mm (8/9)</td>
+                  <td class="py-2 px-2.5 text-right">0.43mm / 1.23×</td>
+                  <td class="py-2 px-2.5 text-right">0.0774 mm</td>
+                </tr>
+                <tr class="hover:bg-[var(--content)] bg-[var(--content)]">
+                  <td class="py-2 px-2.5 font-sans font-semibold text-[var(--primary)]">N1 常规 200Hz (y0=0.34m)</td>
+                  <td class="py-2 px-2.5 text-[var(--success)] font-semibold">新双向 +BV–CF</td>
+                  <td class="py-2 px-2.5 text-right">206.3</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--success)]">0.00 mm</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--success)] font-bold">0.00 mm (0/9)</td>
+                  <td class="py-2 px-2.5 text-right">0.44mm / 1.20×</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--success)]">0.0002 mm</td>
+                </tr>
+                <tr class="hover:bg-[var(--content)]">
+                  <td class="py-2 px-2.5 font-sans font-semibold">B2 高空 300Hz+CCD (y0=0.62m)</td>
+                  <td class="py-2 px-2.5 text-[var(--muted-foreground)]">旧单向 CV–BF</td>
+                  <td class="py-2 px-2.5 text-right">306.8</td>
+                  <td class="py-2 px-2.5 text-right">0.00 mm</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--error)] font-semibold">27.43 mm (9/9)</td>
+                  <td class="py-2 px-2.5 text-right">0.00mm / 1.17×</td>
+                  <td class="py-2 px-2.5 text-right">0.0003 mm</td>
+                </tr>
+                <tr class="hover:bg-[var(--content)] bg-[var(--content)]">
+                  <td class="py-2 px-2.5 font-sans font-semibold text-[var(--primary)]">N2 高空 300Hz+CCD (y0=0.62m)</td>
+                  <td class="py-2 px-2.5 text-[var(--success)] font-semibold">新双向 +BV–CF</td>
+                  <td class="py-2 px-2.5 text-right">245.6</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--success)]">0.00 mm</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--success)] font-bold">0.00 mm (0/9)</td>
+                  <td class="py-2 px-2.5 text-right">0.08mm / 1.19×</td>
+                  <td class="py-2 px-2.5 text-right">0.0041 mm</td>
+                </tr>
+                <tr class="hover:bg-[var(--content)]">
+                  <td class="py-2 px-2.5 font-sans font-semibold">B3 低阻尼高速 2.4m/s</td>
+                  <td class="py-2 px-2.5 text-[var(--muted-foreground)]">旧单向 CV–BF</td>
+                  <td class="py-2 px-2.5 text-right">283.0</td>
+                  <td class="py-2 px-2.5 text-right">0.00 mm</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--error)] font-semibold">27.88 mm (9/9)</td>
+                  <td class="py-2 px-2.5 text-right">0.00mm / 1.42×(19e)</td>
+                  <td class="py-2 px-2.5 text-right">0.0538 mm</td>
+                </tr>
+                <tr class="hover:bg-[var(--content)] bg-[var(--content)]">
+                  <td class="py-2 px-2.5 font-sans font-semibold text-[var(--primary)]">N3 低阻尼高速 2.4m/s</td>
+                  <td class="py-2 px-2.5 text-[var(--success)] font-semibold">新双向 +BV–CF</td>
+                  <td class="py-2 px-2.5 text-right">246.1</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--success)]">0.00 mm</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--success)] font-bold">0.00 mm (0/9)</td>
+                  <td class="py-2 px-2.5 text-right">0.86mm / 1.35×(4e)</td>
+                  <td class="py-2 px-2.5 text-right text-[var(--success)]">0.0231 mm</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
 
@@ -1623,7 +1741,7 @@
         if (!isActive) b.classList.add('bg-[var(--background)]');
         else b.classList.remove('bg-[var(--background)]');
       });
-      ['garments', 'layers', 'siggraph'].forEach(t => {
+      ['garments', 'layers', 'cones', 'siggraph'].forEach(t => {
         document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== target);
       });
     });

@@ -1,6 +1,6 @@
 import warp as wp
 
-from ..collision.body import triangle_closest_point
+from ..collision.body import BodyShape, triangle_closest_point
 from ..collision.separators import separation_eps
 from .contact import contact_potential, friction_work
 
@@ -761,6 +761,229 @@ def mark_hand_pinch_zone(
                     hit = 1.0
                     break
     out_flag[i] = hit
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def reverse_body_vt_gradient(
+    x: wp.array[wp.vec3],
+    current: wp.array[wp.vec3],
+    cloth_faces: wp.array2d[wp.int32],
+    body_current: wp.array[wp.vec3],
+    body_next: wp.array[wp.vec3],
+    body_vert_normals: wp.array[wp.vec3],
+    body_shapes: wp.array[BodyShape],
+    single_mesh: wp.uint64,
+    rev_v_ids: wp.array[wp.int32],
+    rev_v_sub: wp.array[wp.int32],
+    rev_v_slot: wp.array[wp.int32],
+    rev_idx: wp.array[wp.int32],
+    cloth_face_ids: wp.array[wp.int32],
+    rev_count: wp.array[wp.int32],
+    body_radius: float,
+    body_stiffness: float,
+    friction: float,
+    body_mu: wp.array[float],
+    epsilon: float,
+    stride: int,
+    gradient: wp.array[wp.vec3],
+):
+    """Reverse Body-Vertex vs Cloth-Face (BV-CF) signed contact & friction gradient (CUDA-Graph safe).
+
+    Eliminates sharp-tip poke-through (e.g., cone apex / needle / corner piercing cloth triangle interior
+    when all 3 cloth vertices lie outside the rigid body):
+      1. Computes closest point q = w0*x0 + w1*x1 + w2*x2 on cloth triangle to rigid vertex p_b.
+      2. If q is in the outward hemisphere of p_b (dot(q - p_b, n_b_out) >= 0) and d < r_b:
+         applies smooth cubic repulsion along n = (q - p_b) / d.
+      3. If q is behind p_b (h_out < 0, d < 3.5*r_b): verifies whether q actually penetrated the
+         exact watertight single-hull BVH (sign < 0); ONLY if truly inside, pushes the triangle back
+         outward along n_b_out (or hull outward normal) with clamped negative gap — NEVER mis-pushing
+         normal side-draped cloth and NEVER inverting repulsion into inward suction!
+      4. Distributes normal + Coulomb friction gradients to the 3 triangle vertices via barycentric weights.
+    """
+    n_pairs = int(rev_count[0])
+    max_cap = rev_idx.shape[0]
+    if n_pairs > max_cap:
+        n_pairs = max_cap
+    has_mu = body_mu.shape[0] > 0
+    n_shapes = body_shapes.shape[0]
+    r_inner_max = 3.5 * body_radius
+    r_inner_max2 = r_inner_max * r_inner_max
+
+    pair = wp.tid()
+    while pair < n_pairs:
+        k = int(rev_idx[pair])
+        f = int(cloth_face_ids[pair])
+        b_vid = int(rev_v_ids[k])
+        p_b = body_next[b_vid]
+        n_out = body_vert_normals[b_vid]
+
+        i0, i1, i2 = cloth_faces[f, 0], cloth_faces[f, 1], cloth_faces[f, 2]
+        q, bary = triangle_closest_point(x[i0], x[i1], x[i2], p_b)
+        sep = q - p_b
+        d2 = wp.dot(sep, sep)
+        if d2 < r_inner_max2:
+            d = wp.sqrt(d2)
+            h_out = wp.dot(sep, n_out)
+            active = False
+            gap = body_radius
+            normal = n_out
+
+            if h_out >= 0.0:
+                if d < body_radius:
+                    active = True
+                    gap = d
+                    if d > 1.0e-6:
+                        normal = sep / d
+                    else:
+                        normal = n_out
+            else:
+                # Check exact watertight single-hull parity to distinguish true interior poke-through
+                # from benign cloth draped along the exterior side of the cone!
+                m = int(rev_v_sub[k])
+                mesh_id = body_shapes[m].mesh if n_shapes > 1 else single_mesh
+                if mesh_id != wp.uint64(0):
+                    hit = wp.mesh_query_point_sign_parity(mesh_id, q, r_inner_max)
+                    if hit.result and hit.sign < 0.0:
+                        active = True
+                        # Push smoothly back out along apex outward pseudo-normal (clamped pen <= 3*r_b)
+                        gap = wp.max(h_out, -2.0 * body_radius)
+                        normal = n_out
+
+            if active:
+                _, load = contact_potential(gap, body_radius, body_stiffness)
+                if load > 0.0:
+                    contact_force = -load * normal
+                    b_disp = p_b - body_current[b_vid]
+                    v_sep = wp.dot(b_disp, normal)
+                    f_load = load
+                    if v_sep < -5.0e-5 and gap > 0.35 * body_radius:
+                        f_load = float(0.0)
+                    slip_gradient = wp.vec3(0.0)
+                    if f_load > 0.0:
+                        slot = int(rev_v_slot[k])
+                        mu_eff = body_mu[slot] if (has_mu and slot < body_mu.shape[0]) else friction
+                        q_prev = bary[0] * current[i0] + bary[1] * current[i1] + bary[2] * current[i2]
+                        rel = (q - q_prev) - b_disp
+                        _, slip_gradient = friction_work(rel, normal, mu_eff * f_load, epsilon)
+                    total_f = contact_force + slip_gradient
+                    wp.atomic_add(gradient, i0, bary[0] * total_f)
+                    wp.atomic_add(gradient, i1, bary[1] * total_f)
+                    wp.atomic_add(gradient, i2, bary[2] * total_f)
+        pair += stride
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def reverse_body_ee_gradient(
+    x: wp.array[wp.vec3],
+    current: wp.array[wp.vec3],
+    cloth_edges: wp.array2d[wp.int32],
+    body_current: wp.array[wp.vec3],
+    body_next: wp.array[wp.vec3],
+    body_edge_quads: wp.array2d[wp.int32],
+    body_edge_normals: wp.array[wp.vec3],
+    body_shapes: wp.array[BodyShape],
+    single_mesh: wp.uint64,
+    rev_e_sub: wp.array[wp.int32],
+    rev_e_slot: wp.array[wp.int32],
+    rev_e_idx: wp.array[wp.int32],
+    cloth_edge_ids: wp.array[wp.int32],
+    rev_e_count: wp.array[wp.int32],
+    body_radius: float,
+    body_stiffness: float,
+    friction: float,
+    body_mu: wp.array[float],
+    epsilon: float,
+    edge_epsilon: float,
+    stride: int,
+    gradient: wp.array[wp.vec3],
+):
+    """Reverse Body-Edge vs Cloth-Edge (BE-CE) signed contact & friction gradient (CUDA-Graph safe).
+
+    Completes the 3-way Bridson/IPC triangle-mesh collision triad (CV-BF + BV-CF + BE-CE),
+    eliminating sharp-blade / razor-wedge / square-table-edge slicing through cloth edges:
+      1. Computes closest points p_b(s) on rigid sharp edge and q_c(t) on cloth edge.
+      2. Outward half-space (dot(q_c - p_b, n_e_out) >= 0) with d < r_b: cubic repulsion along (q_c - p_b)/d.
+      3. Behind ridge (h_out < 0, d < 3.5*r_b): verifies exact watertight single-hull sign_parity at q_c;
+         ONLY if truly inside the rigid hull (sign < 0), pushes q_c outward along n_e_out with clamped
+         negative gap (zero false push on benign side-draped cloth, zero inward suction!).
+      4. Distributes normal + Coulomb friction gradients to cloth edge endpoints via (1 - t, t).
+    """
+    n_pairs = int(rev_e_count[0])
+    max_cap = rev_e_idx.shape[0]
+    if n_pairs > max_cap:
+        n_pairs = max_cap
+    has_mu = body_mu.shape[0] > 0
+    n_shapes = body_shapes.shape[0]
+    r_inner_max = 3.5 * body_radius
+    r_inner_max2 = r_inner_max * r_inner_max
+
+    pair = wp.tid()
+    while pair < n_pairs:
+        k = int(rev_e_idx[pair])
+        ce = int(cloth_edge_ids[pair])
+        b0 = body_edge_quads[k, 0]
+        b1 = body_edge_quads[k, 1]
+        c0 = cloth_edges[ce, 0]
+        c1 = cloth_edges[ce, 1]
+
+        pb0 = body_next[b0]
+        pb1 = body_next[b1]
+        xc0 = x[c0]
+        xc1 = x[c1]
+        st = wp.closest_point_edge_edge(pb0, pb1, xc0, xc1, edge_epsilon)
+        s = st[0]
+        t = st[1]
+        p_b = pb0 + s * (pb1 - pb0)
+        q_c = xc0 + t * (xc1 - xc0)
+        sep = q_c - p_b
+        d2 = wp.dot(sep, sep)
+        if d2 < r_inner_max2:
+            n_out = body_edge_normals[k]
+            d = wp.sqrt(d2)
+            h_out = wp.dot(sep, n_out)
+            active = False
+            gap = body_radius
+            normal = n_out
+
+            if h_out >= 0.0:
+                if d < body_radius:
+                    active = True
+                    gap = d
+                    if d > 1.0e-6:
+                        normal = sep / d
+                    else:
+                        normal = n_out
+            else:
+                m = int(rev_e_sub[k])
+                mesh_id = body_shapes[m].mesh if n_shapes > 1 else single_mesh
+                if mesh_id != wp.uint64(0):
+                    hit = wp.mesh_query_point_sign_parity(mesh_id, q_c, r_inner_max)
+                    if hit.result and hit.sign < 0.0:
+                        active = True
+                        gap = wp.max(h_out, -2.0 * body_radius)
+                        normal = n_out
+
+            if active:
+                _, load = contact_potential(gap, body_radius, body_stiffness)
+                if load > 0.0:
+                    contact_force = -load * normal
+                    pb_prev = body_current[b0] + s * (body_current[b1] - body_current[b0])
+                    b_disp = p_b - pb_prev
+                    v_sep = wp.dot(b_disp, normal)
+                    f_load = load
+                    if v_sep < -5.0e-5 and gap > 0.35 * body_radius:
+                        f_load = float(0.0)
+                    slip_gradient = wp.vec3(0.0)
+                    if f_load > 0.0:
+                        slot = int(rev_e_slot[k])
+                        mu_eff = body_mu[slot] if (has_mu and slot < body_mu.shape[0]) else friction
+                        q_prev = current[c0] + t * (current[c1] - current[c0])
+                        rel = (q_c - q_prev) - b_disp
+                        _, slip_gradient = friction_work(rel, normal, mu_eff * f_load, epsilon)
+                    total_f = contact_force + slip_gradient
+                    wp.atomic_add(gradient, c0, (1.0 - t) * total_f)
+                    wp.atomic_add(gradient, c1, t * total_f)
+        pair += stride
 
 
 @wp.struct

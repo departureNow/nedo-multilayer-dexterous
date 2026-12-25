@@ -199,3 +199,11 @@
     - 1×3 横屏对比合集：`outputs/max_layers_bench/max_layers_isaac_showcase.mp4`
     - 分场景双视角 PiP 视频：`stack_12L_isaac_pip.mp4`（12/12）、`stack_14L_isaac_pip.mp4`（14/14）、`stack_18L_isaac_pip.mp4`（17/18）
     - 3×4 关键帧验收图：`outputs/max_layers_bench/max_layers_isaac_keyframes.png`
+
+## 阶段 26（2026-12-25）：双向刚柔碰撞内核（Reverse Body-Vertex vs Cloth-Face）根治尖锐圆锥刺穿
+- **问题发现**：3×3 九圆锥尖顶下落压测（`bench_cloth_cone_tips.py`，半顶角 `8.3°/13.1°/19.1°`）中，单向 `CV–BF` 虽实现 `VertPen = 0.00 mm`，但 8/9–9/9 圆锥尖顶穿透布料三角形内部 `18.39–27.88 mm`。
+- **核心落地（100% 纯 NeDO、零重训、CUDA Graph 静态零分支）**：
+  1. `nedo-core/nedo/collision/body.py`：角度加权刚体顶点外法向核与 GPU 两级 AABB + 面球宽相核 `_detect_reverse_vt_pairs`；
+  2. `nedo-core/nedo/energy/kernels.py`：`reverse_body_vt_gradient`（外法向正半球三次势能 + 水密单凸包 `sign_parity` 精确内穿推出 + 重心坐标法向/摩擦梯度分配）；
+  3. `nedo-rigid-elastic/contact_aware_nedo.py`：`reverse_body_vt` 开关接入单次 CUDA Graph。
+- **对照验收**：常规 200Hz / 高空 300Hz+CCD / 低阻尼 `2.4 m/s` 高速砸尖全工况 `ApexPoke` 从 `18.39–27.88 mm (8/9–9/9)` 降至 **`0.00 mm (0/9)`**，`Jitter` 最低 `0.0002 mm`（`206–246 FPS`）；主线 `07_trousers_pl001` 与 `12` 层满层抓举 100% 零退化。

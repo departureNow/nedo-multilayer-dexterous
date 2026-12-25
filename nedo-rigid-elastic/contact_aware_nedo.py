@@ -22,6 +22,7 @@ if str(NEDO_ROOT) not in sys.path:
     sys.path.insert(0, str(NEDO_ROOT))
 
 from nedo.collision import BodyContactQuery, DAT, Detector
+from nedo.collision.body import BodyShape
 from nedo.config import SolverConfig, load_checkpoint
 from nedo.energy.kernels import (
     build_primitive_spheres,
@@ -31,6 +32,8 @@ from nedo.energy.kernels import (
     cloth_vt_gradient_pinch,
     elasticity_gradient,
     mark_hand_pinch_zone,
+    reverse_body_ee_gradient,
+    reverse_body_vt_gradient,
     snapshot_body_load,
     snapshot_cloth_ee_load,
     snapshot_cloth_vt_load,
@@ -91,6 +94,13 @@ class PureContactAwareNeDOSolver:
         pinch_cloth_boost: bool = False,
         pinch_k_scale: float = 3.0,
         pinch_mu_scale: float = 1.4,
+        reverse_body_vt: bool = False,
+        reverse_vt_stiffness_scale: float = 1.0,
+        reverse_vt_max_pairs: int = 65536,
+        reverse_body_ee: bool = False,
+        reverse_ee_stiffness_scale: float = 1.0,
+        reverse_ee_sharp_deg: float = 15.0,
+        reverse_ee_max_pairs: int = 65536,
     ):
         wp.init()
         self.model = model
@@ -106,6 +116,13 @@ class PureContactAwareNeDOSolver:
         self.pinch_cloth_boost = bool(pinch_cloth_boost)
         self.pinch_k_scale = float(pinch_k_scale)
         self.pinch_mu_scale = float(pinch_mu_scale)
+        self.reverse_body_vt = bool(reverse_body_vt)
+        self.reverse_vt_stiffness_scale = float(reverse_vt_stiffness_scale)
+        self._rev_vt_max_pairs = int(reverse_vt_max_pairs)
+        self.reverse_body_ee = bool(reverse_body_ee)
+        self.reverse_ee_stiffness_scale = float(reverse_ee_stiffness_scale)
+        self.reverse_ee_sharp_deg = float(reverse_ee_sharp_deg)
+        self._rev_ee_max_pairs = int(reverse_ee_max_pairs)
 
         self.launcher = KernelLauncher()
         sm_count = wp.get_device(str(self.device)).sm_count
@@ -186,6 +203,26 @@ class PureContactAwareNeDOSolver:
         self._pinch_flag_wp = from_torch(self._pinch_flag_t)
         self._cloth_vt_lag_t = torch.empty(0, dtype=torch.float32, device=self.device)
         self._cloth_ee_lag_t = torch.empty(0, dtype=torch.float32, device=self.device)
+        if self.reverse_body_vt:
+            self._rev_vt_idx = torch.empty(self._rev_vt_max_pairs, dtype=torch.int32, device=self.device)
+            self._rev_vt_face = torch.empty(self._rev_vt_max_pairs, dtype=torch.int32, device=self.device)
+            self._rev_vt_count = torch.zeros(1, dtype=torch.int32, device=self.device)
+            self._rev_vt_query_r = max(0.035, 6.0 * model.config.body_contact_radius)
+        else:
+            self._rev_vt_idx = None
+            self._rev_vt_face = None
+            self._rev_vt_count = None
+            self._rev_vt_query_r = 0.0
+        if self.reverse_body_ee:
+            self._rev_ee_idx = torch.empty(self._rev_ee_max_pairs, dtype=torch.int32, device=self.device)
+            self._rev_ee_edge = torch.empty(self._rev_ee_max_pairs, dtype=torch.int32, device=self.device)
+            self._rev_ee_count = torch.zeros(1, dtype=torch.int32, device=self.device)
+            self._rev_ee_query_r = max(0.035, 6.0 * model.config.body_contact_radius)
+        else:
+            self._rev_ee_idx = None
+            self._rev_ee_edge = None
+            self._rev_ee_count = None
+            self._rev_ee_query_r = 0.0
 
         # Cloth self-collision detector & DAT
         self.detector = Detector(model, self.config)
@@ -201,7 +238,8 @@ class PureContactAwareNeDOSolver:
 
     @torch.no_grad()
     def _compute_gradient(self, cand, inert, pos, bc, pairs, pair_counts=None,
-                          reuse_spheres: bool = False, use_pinch_boost: bool | None = None):
+                          reuse_spheres: bool = False, use_pinch_boost: bool | None = None,
+                          b_curr=None, b_next=None, use_reverse_vt: bool = False, use_reverse_ee: bool = False):
         cfg = self.model.config
         mat = self.model.material
         eps = cfg.friction_eps * cfg.dt
@@ -239,6 +277,73 @@ class PureContactAwareNeDOSolver:
                         (bc.collision_displacement, wp.vec3),
                         (bc.collision_normals, wp.vec3),
                         cfg.body_contact_radius, cfg.body_contact_stiffness, mat.friction, eps,
+                        (grad, wp.vec3),
+                    ],
+                )
+
+            if use_reverse_vt and b_curr is not None and b_next is not None and self._rev_vt_idx is not None:
+                n_sub = len(self.body_query.sub_components)
+                single_mesh = wp.uint64(self.body_query.mesh.id) if (n_sub == 1 and self.body_query.mesh is not None) else wp.uint64(0)
+                shapes = self.body_query.shape_array if n_sub > 1 else wp.empty(0, dtype=BodyShape, device=str(self.device))
+                rev_stride = min(self._rev_vt_idx.shape[0], self.contact_launch_size)
+                self.launcher.launch(
+                    reverse_body_vt_gradient,
+                    rev_stride,
+                    inputs=[
+                        (cand, wp.vec3),
+                        (pos, wp.vec3),
+                        self._faces_wp,
+                        (b_curr, wp.vec3),
+                        (b_next, wp.vec3),
+                        self.body_query._rev_v_normals_wp,
+                        shapes,
+                        single_mesh,
+                        self.body_query._rev_v_ids_wp,
+                        self.body_query._rev_v_sub_wp,
+                        self.body_query._rev_v_slot_wp,
+                        self._rev_vt_idx,
+                        self._rev_vt_face,
+                        self._rev_vt_count,
+                        cfg.body_contact_radius,
+                        cfg.body_contact_stiffness * self.reverse_vt_stiffness_scale,
+                        mat.friction,
+                        self._body_mu_wp,
+                        eps,
+                        rev_stride,
+                        (grad, wp.vec3),
+                    ],
+                )
+
+            if use_reverse_ee and b_curr is not None and b_next is not None and self._rev_ee_idx is not None and len(self.body_query._rev_e_quads) > 0:
+                n_sub = len(self.body_query.sub_components)
+                single_mesh = wp.uint64(self.body_query.mesh.id) if (n_sub == 1 and self.body_query.mesh is not None) else wp.uint64(0)
+                shapes = self.body_query.shape_array if n_sub > 1 else wp.empty(0, dtype=BodyShape, device=str(self.device))
+                rev_e_stride = min(self._rev_ee_idx.shape[0], self.contact_launch_size)
+                self.launcher.launch(
+                    reverse_body_ee_gradient,
+                    rev_e_stride,
+                    inputs=[
+                        (cand, wp.vec3),
+                        (pos, wp.vec3),
+                        self._edges_wp,
+                        (b_curr, wp.vec3),
+                        (b_next, wp.vec3),
+                        self.body_query._rev_e_quads_wp,
+                        self.body_query._rev_e_normals_wp,
+                        shapes,
+                        single_mesh,
+                        self.body_query._rev_e_sub_wp,
+                        self.body_query._rev_e_slot_wp,
+                        self._rev_ee_idx,
+                        self._rev_ee_edge,
+                        self._rev_ee_count,
+                        cfg.body_contact_radius,
+                        cfg.body_contact_stiffness * self.reverse_ee_stiffness_scale,
+                        mat.friction,
+                        self._body_mu_wp,
+                        eps,
+                        self.config.edge_eps,
+                        rev_e_stride,
                         (grad, wp.vec3),
                     ],
                 )
@@ -420,6 +525,9 @@ class PureContactAwareNeDOSolver:
             grad = self._compute_gradient(
                 cand, inert, pos, bc, snap.contacts, pair_counts=pair_counts,
                 reuse_spheres=spheres_ready, use_pinch_boost=do_pinch_boost,
+                b_curr=b_curr, b_next=b_next,
+                use_reverse_vt=(self.reverse_body_vt and (not low_mode)),
+                use_reverse_ee=(self.reverse_body_ee and (not low_mode)),
             )
             spheres_ready = False
             if self.contact_aware:
@@ -583,6 +691,42 @@ class PureContactAwareNeDOSolver:
                 st.collision_snapshot = ContactSnapshot(st.inertial.clone(), pairs)
             st.candidate = st.inertial.detach()
             snapshot_updated = True
+
+        if (self.reverse_body_vt or self.reverse_body_ee) and (not use_low_iters):
+            fs_wp = self._face_spheres_wp if self.reverse_body_vt else self._empty_spheres
+            es_wp = self._edge_spheres_wp if self.reverse_body_ee else self._empty_spheres
+            prim_dim = max(
+                len(self.model.faces) if self.reverse_body_vt else 0,
+                len(self.model.edges) if self.reverse_body_ee else 0,
+            )
+            if prim_dim > 0:
+                with wp.ScopedStream(warp_stream(self.device), sync_enter=False, sync_exit=False):
+                    self.launcher.launch(
+                        build_primitive_spheres,
+                        prim_dim,
+                        inputs=[(st.candidate, wp.vec3), self._faces_wp, self._edges_wp, fs_wp, es_wp],
+                    )
+            if self.reverse_body_vt:
+                self.body_query.detect_reverse_vt(
+                    body_next,
+                    self._face_spheres_wp,
+                    len(self.model.faces),
+                    self._rev_vt_query_r,
+                    self._rev_vt_idx,
+                    self._rev_vt_face,
+                    self._rev_vt_count,
+                )
+            if self.reverse_body_ee:
+                self.body_query.detect_reverse_ee(
+                    body_next,
+                    self._edge_spheres_wp,
+                    len(self.model.edges),
+                    self._rev_ee_query_r,
+                    self._rev_ee_idx,
+                    self._rev_ee_edge,
+                    self._rev_ee_count,
+                    sharp_deg=self.reverse_ee_sharp_deg,
+                )
 
         history_reset = st.history is None
         if history_reset:
