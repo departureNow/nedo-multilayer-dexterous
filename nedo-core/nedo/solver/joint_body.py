@@ -1,8 +1,11 @@
+from dataclasses import replace
+import math
+
 import torch
 
 from ..collision.joint import BodyDAT
 from ..energy import cross_contact, scalar_terms
-from ..state import History
+from ..state import Control, History
 
 
 class JointBody:
@@ -23,6 +26,11 @@ class JointBody:
             prev_face_shape = (num_verts, num_components)
         self.prev_faces = torch.full(prev_face_shape, -1, dtype=torch.int32, device=body.device)
         self.body_max_dist = max(0.01, 4.0 * solver.model.config.body_contact_radius)
+        self._frame_origin = (
+            body[self.joint.comoving_anchor_indices].mean(dim=0)
+            if (config.comoving_frame and len(self.joint.comoving_anchor_indices) > 0)
+            else None
+        )
         self.metrics = {}
 
     def _contact(self, state, frame_body, *, refit=True):
@@ -57,18 +65,82 @@ class JointBody:
 
     @torch.no_grad()
     def step(self, state, control, *, compute_energy=True):
+        max_step = self.config.max_local_body_step
+        if max_step > 0.0 and self.config.max_substeps > 1:
+            b0 = control.body_current
+            b1 = control.body_next
+            if self._frame_origin is not None:
+                idx = self.joint.comoving_anchor_indices
+                c0 = b0[idx].mean(dim=0)
+                c1 = b1[idx].mean(dim=0)
+                diff = (b1 - c1) - (b0 - c0)
+            else:
+                diff = b1 - b0
+            if self.joint.has_unused_vertices:
+                diff = diff[self.joint.body_surface]
+            local_disp = float(diff.norm(dim=-1).max().item()) if len(diff) else 0.0
+            n_sub = min(int(math.ceil(local_disp / max_step)), int(self.config.max_substeps))
+            if n_sub > 1:
+                return self._step_subdivided(state, control, n_sub, compute_energy=compute_energy)
+        return self._step_single(state, control, compute_energy=compute_energy)
+
+    @torch.no_grad()
+    def _step_subdivided(self, state, control, n_sub: int, *, compute_energy: bool):
         solver = self.solver
-        frame_body = self.positions.clone()
-        target = control.body_next
+        orig_cfg = solver.model.config
+        orig_jmodel = self.joint.model
+        sub_cfg = replace(orig_cfg, dt=orig_cfg.dt / n_sub)
+        start_frame = state.frame
+        b0 = control.body_current
+        b1 = control.body_next
+        out = {}
+        try:
+            solver.model.config = sub_cfg
+            self.joint.model = replace(orig_jmodel, config=sub_cfg)
+            prev_b = b0
+            for s in range(1, n_sub + 1):
+                frac = s / n_sub
+                next_b = b1 if s == n_sub else torch.lerp(b0, b1, frac)
+                sub_ctrl = Control(prev_b, next_b, control.pin_targets, control.attachment_targets)
+                out = self._step_single(state, sub_ctrl, compute_energy=compute_energy and s == n_sub)
+                prev_b = next_b
+        finally:
+            solver.model.config = orig_cfg
+            self.joint.model = orig_jmodel
+            state.frame = start_frame + 1
+        return out
+
+    @torch.no_grad()
+    def _step_single(self, state, control, *, compute_energy=True):
+        solver = self.solver
+        use_comoving = self._frame_origin is not None
+        if state.previous_velocity is None:
+            state.previous_velocity = state.velocity.clone()
+        world_inertial, world_init = solver.predict(state, control)
+
+        if use_comoving:
+            c_prev = self._frame_origin
+            c_next = control.body_next[self.joint.comoving_anchor_indices].mean(dim=0)
+            world_x_prev = state.positions
+            local_x_prev = world_x_prev - c_prev
+            frame_body = self.positions - c_prev
+            target = control.body_next - c_next
+            state.positions = local_x_prev
+            state.inertial = world_inertial - c_next
+            init_target = world_init - c_next
+            self.positions = frame_body.clone()
+        else:
+            frame_body = self.positions.clone()
+            target = control.body_next
+            state.inertial = world_inertial
+            init_target = world_init
+
         detections = self.joint.detections
         if self.config.pair_contact_stiffness:
             previous = torch.cat((state.positions, frame_body))
         else:
             previous = None
 
-        if state.previous_velocity is None:
-            state.previous_velocity = state.velocity.clone()
-        state.inertial, init_target = solver.predict(state, control)
         state.candidate, self.positions = self.joint.project(state.positions, frame_body, init_target, frame_body)
         state.collision_snapshot = self.joint.cloth_snapshot
         state.iteration = 0
@@ -86,8 +158,14 @@ class JointBody:
                 combined = self.joint.pack(candidate, self.positions)
                 self._pressure(candidate, previous, gradient=True, current=combined, out=inputs["gradient"][0])
             update, history = network(**inputs)
+            cloth_prop = candidate + update[0]
+            if solver.has_pins and control.pin_targets is not None:
+                cloth_prop = cloth_prop.clone()
+                cloth_prop[solver.pin_indices] = (
+                    control.pin_targets - c_next if use_comoving else control.pin_targets
+                )
             state.candidate, self.positions = self.joint.project(
-                candidate, self.positions, candidate + update[0], target, current=combined,
+                candidate, self.positions, cloth_prop, target, current=combined,
             )
             body_dirty = self.joint.last_body_moved
             state.collision_snapshot = self.joint.cloth_snapshot
@@ -113,5 +191,15 @@ class JointBody:
             )
             if self.config.pair_contact_stiffness:
                 terms["pair_contact"] = self._pressure(state.candidate, previous, gradient=False)
-        solver.finish(state)
+
+        if use_comoving:
+            world_x_next = state.candidate + c_next
+            world_vel = (world_x_next - world_x_prev) / solver.model.config.dt
+            state.positions = world_x_prev
+            state.candidate = world_x_next
+            self.positions = self.positions + c_next
+            self._frame_origin = c_next
+            solver.finish(state, velocity=world_vel)
+        else:
+            solver.finish(state)
         return scalar_terms(terms) if compute_energy else {}

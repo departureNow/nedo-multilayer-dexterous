@@ -207,3 +207,19 @@
   2. `nedo-core/nedo/energy/kernels.py`：`reverse_body_vt_gradient`（外法向正半球三次势能 + 水密单凸包 `sign_parity` 精确内穿推出 + 重心坐标法向/摩擦梯度分配）；
   3. `nedo-rigid-elastic/contact_aware_nedo.py`：`reverse_body_vt` 开关接入单次 CUDA Graph。
 - **对照验收**：常规 200Hz / 高空 300Hz+CCD / 低阻尼 `2.4 m/s` 高速砸尖全工况 `ApexPoke` 从 `18.39–27.88 mm (8/9–9/9)` 降至 **`0.00 mm (0/9)`**，`Jitter` 最低 `0.0002 mm`（`206–246 FPS`）；主线 `07_trousers_pl001` 与 `12` 层满层抓举 100% 零退化。
+
+## 阶段 27：补齐三元完备碰撞（`BE–CE` 刚体锐边 vs 布料边）与刀刃/方棱零切穿验收
+- 在 `nedo/collision/body.py` 与 `nedo/energy/kernels.py` 新增刚体锐边角平分外法向、两级宽相与 `reverse_body_ee_gradient`（单次 CUDA Graph 内零分支），完整覆盖 `CV–BF + BV–CF + BE–CE` 三元接触对。
+- 5 刀刃/方棱 `2.4 m/s` 高速砸刃压测：`EdgeCut` 与 `RidgeSlice` 均降至 **`0.00 mm (0/5)`**（`191–198 FPS`），完成 Isaac Sim RTX + DLSS 电影级对比渲染。
+
+## 阶段 28：GPU 精确三角形-三角形求交审计与高速人体/极致揉团根因定位
+- 新增 `exact_intersection_audit.py`（Warp BVH + 严格 Möller–Trumbore）与 `bench_fast_human_and_crumple.py`。
+- **Part B 揉团**：`JointBody + filter_rings=1 + 动态无上限缓存` 在 50×50 方布与真实 3D 双面 T 恤 `TNLC_042` 上均实现 **`0/0/0` 零自穿插、零死锁**。
+- **Part A 高速人体根因**：① 全球冲刺平动耗尽 DAT `8.5 mm` 预算球并导致 `Kinematic` 线性化滞后；② 原 `BodyDAT` 逐点独立截断撕出 `1.48–11.33 m` 尖刺（`BStr` 达 `193×–5,137×`）并拖垮空间哈希（`1.5–4.9 FPS`）；③ 标量 DAT 截断杀死切向滑动。
+
+## 阶段 29–30：随动参考系 + 非撕裂 BodyDAT + 法向/切向解耦截断与 Isaac Sim RTX + DLSS 对比渲染
+- **随动参考系（Comoving Frame）**：精确剥离主运动体全局平动并转化为增量势能惯性项，跨帧复用接触快照。
+- **二阶段严格认证法向/切向解耦截断（Decoupled Sliding DAT）**：Pass 1 累积阻挡法向仅截断法向逼近、保留切向滑移；Pass 2 全量重认证保持 100% 严格无穿插。
+- **交错式图一致边长有界非撕裂 BodyDAT + 随动局部 CFL 子步**：布料先让步、人体后推进，48 轮精确二次根边长松弛捕获于单次 `torch.cuda.CUDAGraph`（$\eta=0.25$）。
+- **全量 A/B 验收**：`kick 1×/1.5×/2×` 全程 `BodyTri=0 / sh1=0 / finLag=0.0mm`（`kick 2×` 最大滞后 `1728.6 → 2.5 mm`、`BStr 213× → 1.13×`）；`sprint 10/20 m/s` 全程 **`Self=0/0, BodyTri=0, InV=0`**（`sprint 20 m/s` 滞后 `11331 → 130.7(fin 4.9) mm`、`BStr 5137× → 1.49×`、`3.1 → 38.0 FPS`）；Part B 揉团保持 **`0/0/0` 零退化（52.5 / 55.7 FPS）**。
+- **Isaac Sim RTX + DLSS 电影级渲染**：单次启动导出渲染 `sprint_20ms`（0.4× 慢动作）、`kick_2x`（0.5× 慢动作）与 `crumple_tshirt`（0.5× 慢动作）三部 `1920×720 @ 30fps` 对比视频与核验抽帧图，并同步推送至公开仓库。

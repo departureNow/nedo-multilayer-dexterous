@@ -4,6 +4,7 @@ import torch
 
 from ..state import ContactPairs, ContactSnapshot
 from ..warp_utils import KernelLauncher, from_torch
+from .body import _components
 from .dat import DAT
 from .hash import Detector, query_bipartite
 from .topology import contact_filter_keys, mesh_topology
@@ -15,6 +16,14 @@ class JointBodyConfig:
     self_contact: bool = False
     pair_contact_stiffness: float = 0.0
     pair_contact_radius: float | None = None
+    non_tearing: bool = False
+    decoupled_sliding: bool = False
+    comoving_frame: bool = False
+    tangent_keep: float = 1.0
+    body_strain_limit: float = 0.25
+    body_relax_passes: int = 48
+    max_local_body_step: float = 0.0
+    max_substeps: int = 4
 
 
 @dataclass(frozen=True)
@@ -50,7 +59,31 @@ class BodyDAT:
         self.surface_vertices = torch.cat((torch.ones(self.nv, dtype=torch.bool, device=body.device),
                                            self.body_surface))
 
+        # Build connected-component IDs per body vertex (-1 for unused vertices) for non-tearing advancement
+        # and choose the primary moving body component as the comoving frame anchor.
+        self.body_comp_id = torch.full((len(body),), -1, dtype=torch.int32, device=body.device)
+        body_comps = _components(body_faces) if len(body_faces) else []
+        comp_vert_sets = []
+        for cid, comp_f in enumerate(body_comps):
+            v_ids = torch.unique(comp_f)
+            self.body_comp_id[v_ids] = cid
+            comp_vert_sets.append(v_ids)
+        self.num_body_comps = max(len(body_comps), 1)
+        self._body_comp_id_wp = from_torch(self.body_comp_id)
+        self._comp_alpha = torch.ones(self.num_body_comps, dtype=torch.float32, device=body.device)
+        self._comp_ball_alpha = torch.ones(self.num_body_comps, dtype=torch.float32, device=body.device)
+        total_surf = int(self.body_surface.sum().item())
+        if comp_vert_sets and max(len(vs) for vs in comp_vert_sets) > 0.5 * total_surf:
+            self.comoving_anchor_indices = max(comp_vert_sets, key=len)
+        else:
+            self.comoving_anchor_indices = self.body_surface.nonzero().flatten()
+
         body_edges, _, _ = mesh_topology(body_faces)
+        self._body_edges_i32 = body_edges.to(torch.int32).contiguous()
+        self._body_edges_wp = from_torch(self._body_edges_i32)
+        self._safe_frac = torch.ones(len(body), dtype=torch.float32, device=body.device)
+        self._ball_budget = torch.ones(len(body), dtype=torch.float32, device=body.device)
+        self._body_lag = torch.zeros(len(body), dtype=torch.float32, device=body.device)
         faces = torch.cat((cloth.faces, body_faces + self.nv))
         edges = torch.cat((cloth.edges, body_edges + self.nv))
         rest = torch.cat((cloth.rest, body))
@@ -176,6 +209,12 @@ class BodyDAT:
         cross_vt = (pairs.vertex_ids >= self.nv) & (pairs.face_ids < self.nf)
         cross_ee = (pairs.edge_a < self.ne) & (pairs.edge_b >= self.ne)
         self.cross_pairs = pairs.select(cross_vt, cross_ee)
+
+        # All pairs involving at least one body primitive (for non-tearing body-only DAT pass).
+        body_vt = (pairs.vertex_ids >= self.nv) | (pairs.face_ids >= self.nf)
+        body_ee = (pairs.edge_a >= self.ne) | (pairs.edge_b >= self.ne)
+        self.body_cross_pairs = pairs.select(body_vt, body_ee)
+
         self.updates = 0
         self.detections += 1
 
@@ -186,9 +225,74 @@ class BodyDAT:
         if self.snapshot is None or (self.config.refresh_interval is not None
                                       and self.updates >= self.config.refresh_interval):
             self.detect(current)
+
+        if self.config.non_tearing:
+            # Stage 1: Cloth-first projection (with optional normal/tangential decoupled sliding)
+            # while keeping the body stationary so fast body proposals never falsely clip cloth motion.
+            cloth_prop_full = torch.cat((cloth_proposal, body), out=self._proposal_buf)
+            res1 = self.dat.project(
+                self.snapshot,
+                cloth_prop_full,
+                current,
+                decoupled_sliding=self.config.decoupled_sliding,
+                tangent_keep=self.config.tangent_keep,
+            )
+            cur_after_cloth = res1.positions
+            self.updates += 1
+            if int(res1.needs_refresh[0].item()):
+                self.detect(cur_after_cloth)
+
+            # Stage 2: Non-tearing component-uniform body advancement against the already-cleared cloth.
+            if body_proposal is body:
+                self.last_body_moved = False
+                return cur_after_cloth[:self.nv], cur_after_cloth[self.nv:]
+
+            if self.config.body_strain_limit <= 0.0:
+                res2 = self.dat.project_body_uniform(
+                    self.snapshot,
+                    self.body_cross_pairs,
+                    body_proposal,
+                    cur_after_cloth,
+                    self.nv,
+                    self._body_comp_id_wp,
+                    self._comp_alpha,
+                    self._comp_ball_alpha,
+                )
+            else:
+                res2 = self.dat.project_body_coherent(
+                    self.snapshot,
+                    self.body_cross_pairs,
+                    body_proposal,
+                    cur_after_cloth,
+                    self.nv,
+                    self._body_comp_id_wp,
+                    self._body_edges_wp,
+                    len(self._body_edges_i32),
+                    self._comp_alpha,
+                    self._comp_ball_alpha,
+                    self._safe_frac,
+                    self._ball_budget,
+                    self._body_lag,
+                    strain_limit=self.config.body_strain_limit,
+                    relax_passes=self.config.body_relax_passes,
+                )
+            positions = res2.positions
+            refresh, moved = res2.needs_refresh.tolist()
+            if refresh:
+                self.detect(positions)
+            self.last_body_moved = bool(moved)
+            return positions[:self.nv], positions[self.nv:]
+
         proposal = torch.cat((cloth_proposal, body_proposal), out=self._proposal_buf)
         track_from = -1 if self.has_unused_vertices else self.nv
-        result = self.dat.project(self.snapshot, proposal, current, track_moved_from=track_from)
+        result = self.dat.project(
+            self.snapshot,
+            proposal,
+            current,
+            track_moved_from=track_from,
+            decoupled_sliding=self.config.decoupled_sliding,
+            tangent_keep=self.config.tangent_keep,
+        )
         positions = result.positions
         self.updates += 1
         if self.has_unused_vertices:

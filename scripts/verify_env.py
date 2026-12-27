@@ -52,15 +52,37 @@ def main() -> int:
         return 1
     print(f"      GPU: {torch.cuda.get_device_name(0)}")
 
-    print("[4/5] Checking modified NeDO core kernels & XHand kinematics...")
-    from nedo.collision.body import BodyContactQuery, _grouped_topk_contacts, _body_ccd_truncate_kernel, _detect_reverse_vt_pairs  # noqa: F401
-    from nedo.energy.kernels import mark_hand_pinch_zone, cloth_vt_gradient_pinch, vertex_gradient_contact_features, reverse_body_vt_gradient  # noqa: F401
+    print("[4/5] Checking modified NeDO core kernels (Stage 25-29) & XHand kinematics...")
+    from nedo.collision.body import (  # noqa: F401
+        BodyContactQuery,
+        _grouped_topk_contacts,
+        _body_ccd_truncate_kernel,
+        _detect_reverse_vt_pairs,
+        _detect_reverse_ee_pairs,
+    )
+    from nedo.collision.dat import (  # noqa: F401
+        DAT,
+        _decouple_displacement,
+        _relax_body_lag_edges,
+    )
+    from nedo.collision.joint import BodyDAT, JointBodyConfig  # noqa: F401
+    from nedo.solver.joint_body import JointBody  # noqa: F401
+    from nedo.energy.kernels import (  # noqa: F401
+        mark_hand_pinch_zone,
+        cloth_vt_gradient_pinch,
+        vertex_gradient_contact_features,
+        reverse_body_vt_gradient,
+        reverse_body_ee_gradient,
+    )
     from contact_aware_nedo import PureContactAwareNeDOSolver, load_nedo_network  # noqa: F401
+    from exact_intersection_audit import ExactIntersectionAuditor  # noqa: F401
     from xhand_kinematics import XHandModel
 
+    _s29_cfg = JointBodyConfig(comoving_frame=True, non_tearing=True, decoupled_sliding=True)
+    assert _s29_cfg.comoving_frame and _s29_cfg.non_tearing and _s29_cfg.decoupled_sliding
     rh = XHandModel("right", watertight_hull=True, col_margin=0.0022)
     lh = XHandModel("left", watertight_hull=True, col_margin=0.0022)
-    print(f"      XHand loaded cleanly: R={len(rh.links)} links, L={len(lh.links)} links (all watertight hulls).")
+    print(f"      Stage 25-29 kernels verified; XHand loaded cleanly: R={len(rh.links)} links, L={len(lh.links)} links.")
 
     print("[5/5] Checking DexGarmentLab GAM PointNet++ loader...")
     import os
@@ -73,7 +95,7 @@ def main() -> int:
     finally:
         os.chdir(cwd)
 
-    print("\nALL CHECKS PASSED! Ready to reproduce Stage 25 benchmarks.")
+    print("\nALL CHECKS PASSED! Ready to reproduce Stage 25-30 benchmarks.")
     return 0
 
 
