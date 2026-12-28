@@ -17,6 +17,10 @@ wp.set_module_options({"enable_backward": False})
 # Conservative slack for division_plane's 5% minimum ratio (1 / (1 - 0.05) ~= 1 / 0.94).
 _MARGIN_SCALE = wp.constant(1.0 / 0.94)
 
+DAT_MODES = ("iso_dat", "iso_ogc", "aniso_polydat")
+_POLY_BINS = wp.constant(24)
+_POLY_TOTAL_SLOTS = wp.constant(48)
+_POLY_MAX_ROUNDS = 6
 
 
 @dataclass(frozen=True)
@@ -687,15 +691,862 @@ def _apply_body_coherent(
         wp.atomic_max(refresh, 1, 1)
 
 
+@wp.func
+def _ogc_clip_vertex(vertex: int, pos: wp.vec3, normal: wp.vec3, plane: wp.vec3,
+                     gamma: float, eps: float, min_safe_dist: wp.array[float]):
+    s0 = wp.dot(normal, pos - plane) - eps
+    safe_r = gamma * wp.max(s0, 0.0)
+    wp.atomic_min(min_safe_dist, vertex, safe_r)
+
+
+@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
+def _init_ogc(
+    proposed: wp.array[wp.vec3], origin: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3], vert_bounds: wp.array2d[wp.vec3],
+    fractions: wp.array[float], min_safe_dist: wp.array[float],
+    refresh: wp.array[wp.int32],
+):
+    i = wp.tid()
+    p = origin[i]
+    d = proposed[i] - p
+    displacement[i] = d
+    blo, bhi = _expand_box(p, p, wp.length(d))
+    vert_bounds[i, 0] = blo
+    vert_bounds[i, 1] = bhi
+    fractions[i] = 1.0
+    min_safe_dist[i] = 1.0e30
+    if i == 0:
+        refresh[0] = 0
+        if refresh.shape[0] > 1:
+            refresh[1] = 0
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def _vt_ogc(
+    origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
+    vert_bounds: wp.array2d[wp.vec3], face_bounds: wp.array2d[wp.vec3],
+    faces: wp.array2d[wp.int32], vertex_ids: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    pair_counts: wp.array[int], stride: int, gamma: float,
+    min_safe_dist: wp.array[float],
+):
+    count = vertex_ids.shape[0]
+    if pair_counts.shape[0] > 0:
+        count = int(pair_counts[0])
+    for pair in range(wp.tid(), count, stride):
+        v = int(vertex_ids[pair])
+        f = int(face_ids[pair])
+        if _aabbs_separated(vert_bounds[v, 0], vert_bounds[v, 1], face_bounds[f, 0], face_bounds[f, 1]):
+            continue
+        t0, t1, t2 = faces[f, 0], faces[f, 1], faces[f, 2]
+        dv, dt0, dt1, dt2 = displacement[v], displacement[t0], displacement[t1], displacement[t2]
+        if (wp.length_sq(dv) == 0.0 and wp.length_sq(dt0) == 0.0
+                and wp.length_sq(dt1) == 0.0 and wp.length_sq(dt2) == 0.0):
+            continue
+        pv, p0, p1, p2 = origin[v], origin[t0], origin[t1], origin[t2]
+        valid, normal, plane, eps = vt_division_plane(pv, dv, p0, dt0, p1, dt1, p2, dt2)
+        if valid:
+            _ogc_clip_vertex(v, pv, normal, plane, gamma, eps, min_safe_dist)
+            _ogc_clip_vertex(t0, p0, -normal, plane, gamma, eps, min_safe_dist)
+            _ogc_clip_vertex(t1, p1, -normal, plane, gamma, eps, min_safe_dist)
+            _ogc_clip_vertex(t2, p2, -normal, plane, gamma, eps, min_safe_dist)
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def _ee_ogc(
+    origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
+    edge_bounds: wp.array2d[wp.vec3],
+    edges: wp.array2d[wp.int32], edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
+    pair_counts: wp.array[int], stride: int, gamma: float,
+    min_safe_dist: wp.array[float],
+):
+    count = edge_a.shape[0]
+    if pair_counts.shape[0] > 0:
+        count = int(pair_counts[1])
+    for pair in range(wp.tid(), count, stride):
+        ea = int(edge_a[pair])
+        eb = int(edge_b[pair])
+        if _aabbs_separated(edge_bounds[ea, 0], edge_bounds[ea, 1], edge_bounds[eb, 0], edge_bounds[eb, 1]):
+            continue
+        a0, a1 = edges[ea, 0], edges[ea, 1]
+        b0, b1 = edges[eb, 0], edges[eb, 1]
+        da0, da1, db0, db1 = displacement[a0], displacement[a1], displacement[b0], displacement[b1]
+        if (wp.length_sq(da0) == 0.0 and wp.length_sq(da1) == 0.0
+                and wp.length_sq(db0) == 0.0 and wp.length_sq(db1) == 0.0):
+            continue
+        pa0, pa1, pb0, pb1 = origin[a0], origin[a1], origin[b0], origin[b1]
+        valid, normal, plane, eps = ee_division_plane(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
+        if valid:
+            _ogc_clip_vertex(a0, pa0, normal, plane, gamma, eps, min_safe_dist)
+            _ogc_clip_vertex(a1, pa1, normal, plane, gamma, eps, min_safe_dist)
+            _ogc_clip_vertex(b0, pb0, -normal, plane, gamma, eps, min_safe_dist)
+            _ogc_clip_vertex(b1, pb1, -normal, plane, gamma, eps, min_safe_dist)
+
+
+@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
+def _finalize_ogc_fractions(
+    displacement: wp.array[wp.vec3],
+    min_safe_dist: wp.array[float],
+    fractions: wp.array[float],
+):
+    i = wp.tid()
+    d_len = wp.length(displacement[i])
+    r = min_safe_dist[i]
+    if d_len > 1.0e-12 and r < d_len:
+        fractions[i] = wp.clamp(r / d_len, 0.0, 1.0)
+
+
+@wp.func
+def _pack_octant_key(viol: float, pair: int, is_ee: int, role: int) -> wp.int64:
+    # Log-monotonic 31-bit quantization covers [1e-12, 1e+4] with 7+ digits + exact deterministic tie-break.
+    v_q = wp.clamp(
+        wp.int64(wp.floor((wp.log(wp.max(viol, 1.0e-12)) + 28.0) * 5.0e7)),
+        wp.int64(1),
+        wp.int64(2147483640),
+    )
+    tag = (wp.int64(pair) << wp.int64(3)) | (wp.int64(is_ee) << wp.int64(2)) | wp.int64(role)
+    return (v_q << wp.int64(32)) | (tag & wp.int64(0xFFFFFFFF))
+
+
+@wp.func
+def _dir_bin_index(m: wp.vec3, d_proj_v: wp.vec3) -> int:
+    # 24 bins = 8 octants x 3 approach-angle bands (grazing / oblique / head-on)
+    # so curved-surface facets at different angles are captured in Round 0 without colliding.
+    oct = int(0)
+    if m[0] >= 0.0:
+        oct += 1
+    if m[1] >= 0.0:
+        oct += 2
+    if m[2] >= 0.0:
+        oct += 4
+    d_len = wp.length(d_proj_v)
+    c = wp.dot(m, d_proj_v) / wp.max(d_len, 1.0e-12)
+    band = int(0)
+    if c >= 0.70:
+        band = 2
+    elif c >= 0.35:
+        band = 1
+    return oct * 3 + band
+
+
+@wp.func
+def _select_octant_halfspace(
+    vertex: int,
+    pos: wp.vec3,
+    d_orig_v: wp.vec3,
+    d_proj_v: wp.vec3,
+    outward_n: wp.vec3,
+    plane: wp.vec3,
+    gamma: float,
+    eps: float,
+    pair: int,
+    is_ee: int,
+    role: int,
+    record_iso: int,
+    iso_fractions: wp.array[float],
+    oct_key: wp.array2d[wp.int64],
+    v_next_active: wp.array[wp.int32],
+    next_active_flag: wp.array[wp.int32],
+):
+    if record_iso != 0:
+        t = plane_truncation_t(pos, d_orig_v, outward_n, plane, gamma, eps)
+        if t < 1.0:
+            wp.atomic_min(iso_fractions, vertex, t)
+
+    if wp.length_sq(d_proj_v) <= 1.0e-24:
+        return
+
+    s0 = wp.dot(outward_n, pos - plane) - eps
+    m = -outward_n
+    b = float(0.0)
+    if s0 > 0.0:
+        b = gamma * s0
+    viol = wp.dot(m, d_proj_v) - b
+    if viol > 0.0:
+        b_idx = _dir_bin_index(m, d_proj_v)
+        key = _pack_octant_key(viol, pair, is_ee, role)
+        wp.atomic_max(oct_key, vertex, b_idx, key)
+        v_next_active[vertex] = 1
+        wp.atomic_max(next_active_flag, 0, 1)
+
+
+@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
+def _init_polydat(
+    proposed: wp.array[wp.vec3], origin: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3], d_proj: wp.array[wp.vec3],
+    vert_bounds: wp.array2d[wp.vec3], fractions: wp.array[float],
+    t_iso_buf: wp.array[float], plane_count: wp.array[wp.int32],
+    oct_key: wp.array2d[wp.int64],
+    v_act_a: wp.array[wp.int32], v_act_b: wp.array[wp.int32],
+    flag_a: wp.array[wp.int32], flag_b: wp.array[wp.int32],
+    refresh: wp.array[wp.int32],
+):
+    i = wp.tid()
+    p = origin[i]
+    d = proposed[i] - p
+    displacement[i] = d
+    d_proj[i] = d
+    blo, bhi = _expand_box(p, p, wp.length(d))
+    vert_bounds[i, 0] = blo
+    vert_bounds[i, 1] = bhi
+    fractions[i] = 1.0
+    t_iso_buf[i] = 1.0
+    plane_count[i] = 0
+    v_act_a[i] = 1
+    v_act_b[i] = 0
+    for b_idx in range(_POLY_BINS):
+        oct_key[i, b_idx] = wp.int64(0)
+    if i == 0:
+        flag_a[0] = 1
+        flag_b[0] = 0
+        refresh[0] = 0
+        if refresh.shape[0] > 1:
+            refresh[1] = 0
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def _vt_select_polydat(
+    origin: wp.array[wp.vec3], d_orig: wp.array[wp.vec3], d_proj: wp.array[wp.vec3],
+    vert_bounds: wp.array2d[wp.vec3], face_bounds: wp.array2d[wp.vec3],
+    faces: wp.array2d[wp.int32], vertex_ids: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    pair_counts: wp.array[int], stride: int, gamma: float, record_iso: int,
+    v_active: wp.array[wp.int32], active_flag: wp.array[wp.int32],
+    iso_fractions: wp.array[float], oct_key: wp.array2d[wp.int64],
+    v_next_active: wp.array[wp.int32], next_active_flag: wp.array[wp.int32],
+):
+    if active_flag[0] == 0:
+        return
+    count = vertex_ids.shape[0]
+    if pair_counts.shape[0] > 0:
+        count = int(pair_counts[0])
+    for pair in range(wp.tid(), count, stride):
+        v = int(vertex_ids[pair])
+        f = int(face_ids[pair])
+        t0, t1, t2 = faces[f, 0], faces[f, 1], faces[f, 2]
+        av = v_active[v]
+        a0 = v_active[t0]
+        a1 = v_active[t1]
+        a2 = v_active[t2]
+        if av == 0 and a0 == 0 and a1 == 0 and a2 == 0:
+            continue
+        if _aabbs_separated(vert_bounds[v, 0], vert_bounds[v, 1], face_bounds[f, 0], face_bounds[f, 1]):
+            continue
+        dv, dt0, dt1, dt2 = d_orig[v], d_orig[t0], d_orig[t1], d_orig[t2]
+        if (wp.length_sq(dv) == 0.0 and wp.length_sq(dt0) == 0.0
+                and wp.length_sq(dt1) == 0.0 and wp.length_sq(dt2) == 0.0):
+            continue
+        pv, p0, p1, p2 = origin[v], origin[t0], origin[t1], origin[t2]
+        valid, normal, plane, eps = vt_division_plane(pv, dv, p0, dt0, p1, dt1, p2, dt2)
+        if valid:
+            if av != 0:
+                _select_octant_halfspace(
+                    v, pv, dv, d_proj[v], normal, plane, gamma, eps,
+                    pair, 0, 0, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
+            if a0 != 0:
+                _select_octant_halfspace(
+                    t0, p0, dt0, d_proj[t0], -normal, plane, gamma, eps,
+                    pair, 0, 1, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
+            if a1 != 0:
+                _select_octant_halfspace(
+                    t1, p1, dt1, d_proj[t1], -normal, plane, gamma, eps,
+                    pair, 0, 2, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
+            if a2 != 0:
+                _select_octant_halfspace(
+                    t2, p2, dt2, d_proj[t2], -normal, plane, gamma, eps,
+                    pair, 0, 3, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def _ee_select_polydat(
+    origin: wp.array[wp.vec3], d_orig: wp.array[wp.vec3], d_proj: wp.array[wp.vec3],
+    edge_bounds: wp.array2d[wp.vec3],
+    edges: wp.array2d[wp.int32], edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
+    pair_counts: wp.array[int], stride: int, gamma: float, record_iso: int,
+    v_active: wp.array[wp.int32], active_flag: wp.array[wp.int32],
+    iso_fractions: wp.array[float], oct_key: wp.array2d[wp.int64],
+    v_next_active: wp.array[wp.int32], next_active_flag: wp.array[wp.int32],
+):
+    if active_flag[0] == 0:
+        return
+    count = edge_a.shape[0]
+    if pair_counts.shape[0] > 0:
+        count = int(pair_counts[1])
+    for pair in range(wp.tid(), count, stride):
+        ea = int(edge_a[pair])
+        eb = int(edge_b[pair])
+        a0, a1 = edges[ea, 0], edges[ea, 1]
+        b0, b1 = edges[eb, 0], edges[eb, 1]
+        aa0 = v_active[a0]
+        aa1 = v_active[a1]
+        ab0 = v_active[b0]
+        ab1 = v_active[b1]
+        if aa0 == 0 and aa1 == 0 and ab0 == 0 and ab1 == 0:
+            continue
+        if _aabbs_separated(edge_bounds[ea, 0], edge_bounds[ea, 1], edge_bounds[eb, 0], edge_bounds[eb, 1]):
+            continue
+        da0, da1, db0, db1 = d_orig[a0], d_orig[a1], d_orig[b0], d_orig[b1]
+        if (wp.length_sq(da0) == 0.0 and wp.length_sq(da1) == 0.0
+                and wp.length_sq(db0) == 0.0 and wp.length_sq(db1) == 0.0):
+            continue
+        pa0, pa1, pb0, pb1 = origin[a0], origin[a1], origin[b0], origin[b1]
+        valid, normal, plane, eps = ee_division_plane(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
+        if valid:
+            if aa0 != 0:
+                _select_octant_halfspace(
+                    a0, pa0, da0, d_proj[a0], normal, plane, gamma, eps,
+                    pair, 1, 0, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
+            if aa1 != 0:
+                _select_octant_halfspace(
+                    a1, pa1, da1, d_proj[a1], normal, plane, gamma, eps,
+                    pair, 1, 1, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
+            if ab0 != 0:
+                _select_octant_halfspace(
+                    b0, pb0, db0, d_proj[b0], -normal, plane, gamma, eps,
+                    pair, 1, 2, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
+            if ab1 != 0:
+                _select_octant_halfspace(
+                    b1, pb1, db1, d_proj[b1], -normal, plane, gamma, eps,
+                    pair, 1, 3, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
+
+
+@wp.func
+def _solve_3d_qp_gi(
+    i: int,
+    planes: wp.array2d[wp.vec4],
+    n_planes: int,
+    d0: wp.vec3,
+    d0_len: float,
+    off: wp.vec3,
+    r_eff: float,
+    max_pivots: int,
+) -> wp.vec3:
+    """Exact 3D active-set QP (Goldfarb-Idnani) in GPU registers:
+    min 0.5 ||d - d_start||^2  s.t.  m_k^T d <= 0.9995 * b_k  (k=0..n_planes-1, b_k >= 0).
+    Converges in 1-5 pivots to FP32 precision even for near-parallel curved-surface facets.
+    """
+    # Clamp target onto broad-phase ball first so linear QP target is already inside the ball.
+    tb0 = off + d0
+    tb0_len = wp.length(tb0)
+    if tb0_len > r_eff and tb0_len > 1.0e-12:
+        d_start = tb0 * (r_eff / tb0_len) - off
+    else:
+        d_start = d0
+
+    d = d_start
+    tol = 1.0e-7 * wp.max(d0_len, 1.0e-4)
+    zero_margin = 1.0e-6 * wp.max(d0_len, 1.0e-4)
+
+    # Register-resident active set of size <= 3 (in R^3, optimal active basis has size at most 3).
+    na = int(0)
+    ai0 = int(-1)
+    ai1 = int(-1)
+    ai2 = int(-1)
+    am0 = wp.vec3(0.0)
+    am1 = wp.vec3(0.0)
+    am2 = wp.vec3(0.0)
+    al0 = float(0.0)
+    al1 = float(0.0)
+    al2 = float(0.0)
+
+    for _outer in range(max_pivots):
+        # 1) Find the most violated constraint outside the active set.
+        best_k = int(-1)
+        best_v = tol
+        for k in range(n_planes):
+            if k == ai0 or k == ai1 or k == ai2:
+                continue
+            pk = planes[i, k]
+            mk = wp.vec3(pk[0], pk[1], pk[2])
+            bk = pk[3] * 0.9995
+            if pk[3] <= 1.0e-12:
+                bk = -zero_margin
+            v = wp.dot(mk, d) - bk
+            if v > best_v:
+                best_v = v
+                best_k = k
+        if best_k < 0:
+            break
+
+        pp = planes[i, best_k]
+        mp = wp.vec3(pp[0], pp[1], pp[2])
+        bp = pp[3] * 0.9995
+        if pp[3] <= 1.0e-12:
+            bp = -zero_margin
+        lp = float(0.0)
+
+        # 2) Inner dual active-set loop for adding constraint best_k (at most 4 drops).
+        failed = int(0)
+        for _inner in range(5):
+            viol = wp.dot(mp, d) - bp
+            if viol <= tol:
+                break
+
+            r0 = float(0.0)
+            r1 = float(0.0)
+            r2 = float(0.0)
+            z = -mp
+
+            if na == 1:
+                r0 = wp.dot(am0, mp)
+                z = -mp + r0 * am0
+            elif na == 2:
+                g01 = wp.dot(am0, am1)
+                det = 1.0 - g01 * g01
+                c0 = wp.dot(am0, mp)
+                c1 = wp.dot(am1, mp)
+                inv_det = 1.0 / wp.max(det, 1.0e-12)
+                r0 = (c0 - g01 * c1) * inv_det
+                r1 = (c1 - g01 * c0) * inv_det
+                z = -mp + r0 * am0 + r1 * am1
+            elif na == 3:
+                g01 = wp.dot(am0, am1)
+                g02 = wp.dot(am0, am2)
+                g12 = wp.dot(am1, am2)
+                cof00 = 1.0 - g12 * g12
+                cof01 = g02 * g12 - g01
+                cof02 = g01 * g12 - g02
+                cof11 = 1.0 - g02 * g02
+                cof12 = g01 * g02 - g12
+                cof22 = 1.0 - g01 * g01
+                det = cof00 + g01 * cof01 + g02 * cof02
+                c0 = wp.dot(am0, mp)
+                c1 = wp.dot(am1, mp)
+                c2 = wp.dot(am2, mp)
+                inv_det = 1.0 / wp.max(det, 1.0e-12)
+                r0 = (cof00 * c0 + cof01 * c1 + cof02 * c2) * inv_det
+                r1 = (cof01 * c0 + cof11 * c1 + cof12 * c2) * inv_det
+                r2 = (cof02 * c0 + cof12 * c1 + cof22 * c2) * inv_det
+                z = wp.vec3(0.0)
+
+            # Dual blocking step t1 = min_{j in A, r_j > 0} (lambda_j / r_j).
+            t1 = float(1.0e30)
+            drop_slot = int(-1)
+            if na >= 1 and r0 > 1.0e-10:
+                cand = al0 / r0
+                if cand < t1:
+                    t1 = cand
+                    drop_slot = 0
+            if na >= 2 and r1 > 1.0e-10:
+                cand = al1 / r1
+                if cand < t1:
+                    t1 = cand
+                    drop_slot = 1
+            if na >= 3 and r2 > 1.0e-10:
+                cand = al2 / r2
+                if cand < t1:
+                    t1 = cand
+                    drop_slot = 2
+
+            # Primal step t2 to satisfy m_p^T (d + t2 * z) = b_p.
+            z2 = wp.length_sq(z)
+            t2 = float(1.0e30)
+            if na < 3 and z2 > 1.0e-6:
+                t2 = viol / z2
+
+            t = wp.min(t1, t2)
+            if t >= 1.0e29:
+                failed = 1
+                break
+
+            # Advance primal & dual variables.
+            if z2 > 1.0e-12 and na < 3:
+                d = d + t * z
+            if na >= 1:
+                al0 = wp.max(0.0, al0 - t * r0)
+            if na >= 2:
+                al1 = wp.max(0.0, al1 - t * r1)
+            if na >= 3:
+                al2 = wp.max(0.0, al2 - t * r2)
+            lp = lp + t
+
+            if t2 <= t1 and na < 3 and z2 > 1.0e-6:
+                # Full step: add best_k to active set and recompute d from dual to avoid FP32 drift.
+                if na == 0:
+                    ai0 = best_k
+                    am0 = mp
+                    al0 = lp
+                    na = 1
+                    d = d_start - al0 * am0
+                elif na == 1:
+                    ai1 = best_k
+                    am1 = mp
+                    al1 = lp
+                    na = 2
+                    d = d_start - al0 * am0 - al1 * am1
+                else:
+                    ai2 = best_k
+                    am2 = mp
+                    al2 = lp
+                    na = 3
+                    d = d_start - al0 * am0 - al1 * am1 - al2 * am2
+                break
+            else:
+                # Partial dual step: drop blocking constraint drop_slot and continue inner loop.
+                if drop_slot < 0:
+                    failed = 1
+                    break
+                if drop_slot == 0:
+                    ai0 = ai1
+                    am0 = am1
+                    al0 = al1
+                    ai1 = ai2
+                    am1 = am2
+                    al1 = al2
+                    ai2 = -1
+                    al2 = 0.0
+                elif drop_slot == 1:
+                    ai1 = ai2
+                    am1 = am2
+                    al1 = al2
+                    ai2 = -1
+                    al2 = 0.0
+                else:
+                    ai2 = -1
+                    al2 = 0.0
+                na -= 1
+                # Recompute d consistently from remaining active set + lp * mp.
+                d = d_start - lp * mp
+                if na >= 1:
+                    d = d - al0 * am0
+                if na >= 2:
+                    d = d - al1 * am1
+
+        if failed != 0:
+            break
+
+    # 3) Lightweight primal polish ONLY if tiny residual remains (e.g. near-degenerate 4-plane apex).
+    for _pol in range(8):
+        max_v = float(0.0)
+        for k in range(n_planes):
+            pk = planes[i, k]
+            mk = wp.vec3(pk[0], pk[1], pk[2])
+            bk = pk[3] * 0.9995
+            if pk[3] <= 1.0e-12:
+                bk = -zero_margin
+            v = wp.dot(mk, d) - bk
+            if v > 0.0:
+                d = d - v * mk
+                if v > max_v:
+                    max_v = v
+        if max_v <= tol:
+            break
+
+    # 4) Polish tiny FP32 residuals on zero-slack (b == 0) constraints strictly outward so plane_truncation_t == 1.0.
+    eps_zero = 2.0e-6 * wp.max(d0_len, 1.0e-4)
+    for k in range(n_planes):
+        pk = planes[i, k]
+        if pk[3] <= 1.0e-12:
+            mk = wp.vec3(pk[0], pk[1], pk[2])
+            md = wp.dot(mk, d)
+            if md > 0.0 and md <= eps_zero:
+                d = d - (md + 1.0e-7 * wp.max(d0_len, 1.0e-4)) * mk
+
+    return d
+
+
+@wp.func
+def _certify_and_clamp_poly(
+    i: int,
+    planes: wp.array2d[wp.vec4],
+    n_planes: int,
+    d: wp.vec3,
+    d0: wp.vec3,
+    d0_len: float,
+    t_iso: float,
+    stats: wp.array[wp.int32],
+) -> wp.vec3:
+    alpha = float(1.0)
+    hard_block = int(0)
+    for k in range(n_planes):
+        pk = planes[i, k]
+        mk = wp.vec3(pk[0], pk[1], pk[2])
+        b = pk[3]
+        md = wp.dot(mk, d)
+        if md > b:
+            if b <= 1.0e-12:
+                hard_block = 1
+                alpha = 0.0
+            else:
+                a_k = b / md
+                if a_k < alpha:
+                    alpha = a_k
+
+    if hard_block != 0 or alpha < 1.0:
+        wp.atomic_add(stats, 2, 1)  # fallback_verts
+        d_scaled = d * (alpha * 0.999)
+        d_iso = d0 * t_iso
+        if hard_block != 0 or wp.length_sq(d_scaled) < wp.length_sq(d_iso):
+            iso_ok = int(1)
+            if hard_block != 0:
+                for k in range(n_planes):
+                    pk = planes[i, k]
+                    if pk[3] <= 1.0e-12 and wp.dot(wp.vec3(pk[0], pk[1], pk[2]), d_iso) > 0.0:
+                        iso_ok = 0
+            if iso_ok != 0:
+                d = d_iso
+            else:
+                d = wp.vec3(0.0)
+                wp.atomic_add(stats, 3, 1)  # infeasible_zero_verts
+        else:
+            d = d_scaled
+
+    # Enforce strict non-expansiveness ||d|| <= ||d_orig|| so Pass 1 expanded AABBs remain 100% valid.
+    d_len = wp.length(d)
+    if d_len > d0_len and d_len > 1.0e-12:
+        d = d * (d0_len / d_len)
+    return d
+
+
+@wp.func
+def _reconstruct_octant_plane(
+    key: wp.int64,
+    origin: wp.array[wp.vec3],
+    d_orig: wp.array[wp.vec3],
+    faces: wp.array2d[wp.int32],
+    edges: wp.array2d[wp.int32],
+    vertex_ids: wp.array[wp.int32],
+    face_ids: wp.array[wp.int32],
+    edge_a: wp.array[wp.int32],
+    edge_b: wp.array[wp.int32],
+    gamma: float,
+):
+    tag = key & wp.int64(0xFFFFFFFF)
+    role = int(tag & wp.int64(3))
+    is_ee = int((tag >> wp.int64(2)) & wp.int64(1))
+    pair = int(tag >> wp.int64(3))
+    if is_ee == 0:
+        v = int(vertex_ids[pair])
+        f = int(face_ids[pair])
+        t0 = int(faces[f, 0])
+        t1 = int(faces[f, 1])
+        t2 = int(faces[f, 2])
+        pv, p0, p1, p2 = origin[v], origin[t0], origin[t1], origin[t2]
+        dv, dt0, dt1, dt2 = d_orig[v], d_orig[t0], d_orig[t1], d_orig[t2]
+        valid, normal, plane, eps = vt_division_plane(pv, dv, p0, dt0, p1, dt1, p2, dt2)
+        if not valid:
+            return False, wp.vec4(0.0)
+        out_n = normal
+        pos_r = pv
+        if role == 1:
+            out_n = -normal
+            pos_r = p0
+        elif role == 2:
+            out_n = -normal
+            pos_r = p1
+        elif role == 3:
+            out_n = -normal
+            pos_r = p2
+        s0 = wp.dot(out_n, pos_r - plane) - eps
+        m = -out_n
+        b = float(0.0)
+        if s0 > 0.0:
+            b = gamma * s0
+        return True, wp.vec4(m[0], m[1], m[2], b)
+    else:
+        ea = int(edge_a[pair])
+        eb = int(edge_b[pair])
+        a0 = int(edges[ea, 0])
+        a1 = int(edges[ea, 1])
+        b0 = int(edges[eb, 0])
+        b1 = int(edges[eb, 1])
+        pa0, pa1, pb0, pb1 = origin[a0], origin[a1], origin[b0], origin[b1]
+        da0, da1, db0, db1 = d_orig[a0], d_orig[a1], d_orig[b0], d_orig[b1]
+        valid, normal, plane, eps = ee_division_plane(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
+        if not valid:
+            return False, wp.vec4(0.0)
+        out_n = normal
+        pos_r = pa0
+        if role == 1:
+            pos_r = pa1
+        elif role == 2:
+            out_n = -normal
+            pos_r = pb0
+        elif role == 3:
+            out_n = -normal
+            pos_r = pb1
+        s0 = wp.dot(out_n, pos_r - plane) - eps
+        m = -out_n
+        b = float(0.0)
+        if s0 > 0.0:
+            b = gamma * s0
+        return True, wp.vec4(m[0], m[1], m[2], b)
+
+
+@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
+def _commit_and_solve_polydat(
+    reference: wp.array[wp.vec3],
+    origin: wp.array[wp.vec3],
+    d_orig: wp.array[wp.vec3],
+    faces: wp.array2d[wp.int32],
+    edges: wp.array2d[wp.int32],
+    vertex_ids: wp.array[wp.int32],
+    face_ids: wp.array[wp.int32],
+    edge_a: wp.array[wp.int32],
+    edge_b: wp.array[wp.int32],
+    gamma: float,
+    radius: float,
+    max_iters: int,
+    round_idx: int,
+    fractions: wp.array[float],
+    t_iso_buf: wp.array[float],
+    oct_key: wp.array2d[wp.int64],
+    planes: wp.array2d[wp.vec4],
+    plane_count: wp.array[wp.int32],
+    v_prev_active: wp.array[wp.int32],
+    prev_flag: wp.array[wp.int32],
+    v_next_active: wp.array[wp.int32],
+    next_flag: wp.array[wp.int32],
+    d_proj: wp.array[wp.vec3],
+    stats: wp.array[wp.int32],
+):
+    i = wp.tid()
+    if round_idx == 0:
+        t_iso_buf[i] = fractions[i]
+        fractions[i] = 1.0
+
+    # Clear previous round's active bit so prev_flag/v_prev_active are ready for next ping-pong swap.
+    v_prev_active[i] = 0
+    if i == 0:
+        prev_flag[0] = 0
+
+    if next_flag[0] == 0:
+        return
+    if v_next_active[i] == 0:
+        return
+
+    if round_idx == 0:
+        wp.atomic_add(stats, 0, 1)  # clipped_verts
+    else:
+        wp.atomic_add(stats, 1, 1)  # multi_round_verts (cutting-plane iterations > 1)
+
+    n_p = plane_count[i]
+    for b_idx in range(_POLY_BINS):
+        key = oct_key[i, b_idx]
+        if key != wp.int64(0):
+            oct_key[i, b_idx] = wp.int64(0)
+            ok, pl = _reconstruct_octant_plane(
+                key, origin, d_orig, faces, edges, vertex_ids, face_ids, edge_a, edge_b, gamma
+            )
+            if ok and n_p < _POLY_TOTAL_SLOTS:
+                planes[i, n_p] = pl
+                n_p += 1
+
+    plane_count[i] = n_p
+    if n_p <= 0:
+        v_next_active[i] = 0
+        return
+
+    d0 = d_orig[i]
+    d0_len = wp.length(d0)
+    t_iso = t_iso_buf[i]
+    off = origin[i] - reference[i]
+    r_eff = wp.max(radius, wp.length(off))
+
+    d = _solve_3d_qp_gi(i, planes, n_p, d0, d0_len, off, r_eff, max_iters)
+    d = _certify_and_clamp_poly(i, planes, n_p, d, d0, d0_len, t_iso, stats)
+    d_proj[i] = d
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def _vt_certify_polydat(
+    origin: wp.array[wp.vec3], d_orig: wp.array[wp.vec3], d_proj: wp.array[wp.vec3],
+    vert_bounds: wp.array2d[wp.vec3], face_bounds: wp.array2d[wp.vec3],
+    faces: wp.array2d[wp.int32], vertex_ids: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    pair_counts: wp.array[int], stride: int, gamma: float,
+    v_overflow: wp.array[wp.int32], overflow_flag: wp.array[wp.int32],
+    fractions: wp.array[float],
+):
+    if overflow_flag[0] == 0:
+        return
+    count = vertex_ids.shape[0]
+    if pair_counts.shape[0] > 0:
+        count = int(pair_counts[0])
+    for pair in range(wp.tid(), count, stride):
+        v = int(vertex_ids[pair])
+        f = int(face_ids[pair])
+        t0, t1, t2 = faces[f, 0], faces[f, 1], faces[f, 2]
+        ov_v = v_overflow[v]
+        ov_0 = v_overflow[t0]
+        ov_1 = v_overflow[t1]
+        ov_2 = v_overflow[t2]
+        if ov_v == 0 and ov_0 == 0 and ov_1 == 0 and ov_2 == 0:
+            continue
+        if _aabbs_separated(vert_bounds[v, 0], vert_bounds[v, 1], face_bounds[f, 0], face_bounds[f, 1]):
+            continue
+        dv, dt0, dt1, dt2 = d_orig[v], d_orig[t0], d_orig[t1], d_orig[t2]
+        if (wp.length_sq(dv) == 0.0 and wp.length_sq(dt0) == 0.0
+                and wp.length_sq(dt1) == 0.0 and wp.length_sq(dt2) == 0.0):
+            continue
+        pv, p0, p1, p2 = origin[v], origin[t0], origin[t1], origin[t2]
+        valid, normal, plane, eps = vt_division_plane(pv, dv, p0, dt0, p1, dt1, p2, dt2)
+        if valid:
+            if ov_v != 0:
+                _clip_vertex(v, pv, d_proj[v], normal, plane, gamma, eps, fractions)
+            if ov_0 != 0:
+                _clip_vertex(t0, p0, d_proj[t0], -normal, plane, gamma, eps, fractions)
+            if ov_1 != 0:
+                _clip_vertex(t1, p1, d_proj[t1], -normal, plane, gamma, eps, fractions)
+            if ov_2 != 0:
+                _clip_vertex(t2, p2, d_proj[t2], -normal, plane, gamma, eps, fractions)
+
+
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+def _ee_certify_polydat(
+    origin: wp.array[wp.vec3], d_orig: wp.array[wp.vec3], d_proj: wp.array[wp.vec3],
+    edge_bounds: wp.array2d[wp.vec3],
+    edges: wp.array2d[wp.int32], edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
+    pair_counts: wp.array[int], stride: int, gamma: float,
+    v_overflow: wp.array[wp.int32], overflow_flag: wp.array[wp.int32],
+    fractions: wp.array[float],
+):
+    if overflow_flag[0] == 0:
+        return
+    count = edge_a.shape[0]
+    if pair_counts.shape[0] > 0:
+        count = int(pair_counts[1])
+    for pair in range(wp.tid(), count, stride):
+        ea = int(edge_a[pair])
+        eb = int(edge_b[pair])
+        a0, a1 = edges[ea, 0], edges[ea, 1]
+        b0, b1 = edges[eb, 0], edges[eb, 1]
+        ov_a0 = v_overflow[a0]
+        ov_a1 = v_overflow[a1]
+        ov_b0 = v_overflow[b0]
+        ov_b1 = v_overflow[b1]
+        if ov_a0 == 0 and ov_a1 == 0 and ov_b0 == 0 and ov_b1 == 0:
+            continue
+        if _aabbs_separated(edge_bounds[ea, 0], edge_bounds[ea, 1], edge_bounds[eb, 0], edge_bounds[eb, 1]):
+            continue
+        da0, da1, db0, db1 = d_orig[a0], d_orig[a1], d_orig[b0], d_orig[b1]
+        if (wp.length_sq(da0) == 0.0 and wp.length_sq(da1) == 0.0
+                and wp.length_sq(db0) == 0.0 and wp.length_sq(db1) == 0.0):
+            continue
+        pa0, pa1, pb0, pb1 = origin[a0], origin[a1], origin[b0], origin[b1]
+        valid, normal, plane, eps = ee_division_plane(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
+        if valid:
+            if ov_a0 != 0:
+                _clip_vertex(a0, pa0, d_proj[a0], normal, plane, gamma, eps, fractions)
+            if ov_a1 != 0:
+                _clip_vertex(a1, pa1, d_proj[a1], normal, plane, gamma, eps, fractions)
+            if ov_b0 != 0:
+                _clip_vertex(b0, pb0, d_proj[b0], -normal, plane, gamma, eps, fractions)
+            if ov_b1 != 0:
+                _clip_vertex(b1, pb1, d_proj[b1], -normal, plane, gamma, eps, fractions)
+
 
 class DAT:
     """Divide and Truncate (DAT) to guarantee intersection-free vertex updates."""
 
-    def __init__(self, model, *, query_radius=0.02, gamma=0.85):
+    def __init__(self, model, *, query_radius=0.02, gamma=0.85, mode: str = "iso_dat", poly_iters: int = 24):
+        if mode not in DAT_MODES:
+            raise ValueError(f"Unknown DAT mode: {mode!r}, expected one of {DAT_MODES}")
         wp.init()
         self.launcher = KernelLauncher(max_blocks=wp.get_device(str(model.rest.device)).sm_count * 16)
         self.query_radius = query_radius
         self.gamma = gamma
+        self.mode = mode
+        self.poly_iters = int(poly_iters)
+        self._device = model.rest.device
+        self._num_verts = len(model.rest)
         self._empty_counts = model.rest.new_empty(0, dtype=torch.int32)
         self._faces_i32 = model.faces.to(torch.int32).contiguous()
         self._edges_i32 = model.edges.to(torch.int32).contiguous()
@@ -703,7 +1554,7 @@ class DAT:
         self._faces_wp = from_torch(self._faces_i32)
         self._edges_wp = from_torch(self._edges_i32)
 
-        num_verts = len(model.rest)
+        num_verts = self._num_verts
         self._displacement = model.rest.new_empty((num_verts, 3))
         self._vert_bounds = model.rest.new_empty((num_verts, 2, 3))
         self._fractions = model.rest.new_empty(num_verts)
@@ -725,6 +1576,56 @@ class DAT:
         self._relax_origin_buf = None
         self._relax_prop_buf = None
 
+        self._min_safe_dist = None
+        self._min_safe_dist_wp = None
+        self._poly_planes = None
+        self._poly_stats = torch.zeros(4, dtype=torch.int32, device=self._device)
+        self._poly_stats_wp = from_torch(self._poly_stats)
+        if mode == "iso_ogc":
+            self._ensure_ogc_buffers()
+        elif mode == "aniso_polydat":
+            self._ensure_poly_buffers()
+
+    def _ensure_ogc_buffers(self):
+        if self._min_safe_dist is None:
+            self._min_safe_dist = torch.empty(self._num_verts, dtype=torch.float32, device=self._device)
+            self._min_safe_dist_wp = from_torch(self._min_safe_dist)
+
+    def _ensure_poly_buffers(self):
+        if self._poly_planes is None:
+            nv = self._num_verts
+            slots = int(_POLY_TOTAL_SLOTS)
+            self._poly_planes = torch.empty((nv, slots, 4), dtype=torch.float32, device=self._device)
+            self._poly_plane_count = torch.empty(nv, dtype=torch.int32, device=self._device)
+            self._poly_oct_key = torch.empty((nv, int(_POLY_BINS)), dtype=torch.int64, device=self._device)
+            self._poly_d_proj = torch.empty((nv, 3), dtype=torch.float32, device=self._device)
+            self._poly_t_iso = torch.empty(nv, dtype=torch.float32, device=self._device)
+            self._poly_v_act_a = torch.empty(nv, dtype=torch.int32, device=self._device)
+            self._poly_v_act_b = torch.empty(nv, dtype=torch.int32, device=self._device)
+            self._poly_flag_a = torch.empty(1, dtype=torch.int32, device=self._device)
+            self._poly_flag_b = torch.empty(1, dtype=torch.int32, device=self._device)
+            self._poly_planes_wp = from_torch(self._poly_planes, dtype=wp.vec4)
+            self._poly_plane_count_wp = from_torch(self._poly_plane_count)
+            self._poly_oct_key_wp = from_torch(self._poly_oct_key, dtype=wp.int64)
+            self._poly_d_proj_wp = from_torch(self._poly_d_proj, dtype=wp.vec3)
+            self._poly_t_iso_wp = from_torch(self._poly_t_iso)
+            self._poly_v_act_a_wp = from_torch(self._poly_v_act_a)
+            self._poly_v_act_b_wp = from_torch(self._poly_v_act_b)
+            self._poly_flag_a_wp = from_torch(self._poly_flag_a)
+            self._poly_flag_b_wp = from_torch(self._poly_flag_b)
+
+    def reset_poly_stats(self):
+        self._poly_stats.zero_()
+
+    def get_poly_stats(self) -> dict:
+        s = self._poly_stats.tolist()
+        return {
+            "clipped_verts": int(s[0]),
+            "overflow_verts": int(s[1]),
+            "fallback_verts": int(s[2]),
+            "infeasible_zero_verts": int(s[3]),
+        }
+
     @property
     def radius(self):
         return self.gamma * self.query_radius * 0.5
@@ -732,7 +1633,12 @@ class DAT:
     @torch.no_grad()
     def project(self, snapshot: ContactSnapshot, proposed: torch.Tensor, current: torch.Tensor,
                 *, pair_counts=None, track_moved_from: int = -1,
-                decoupled_sliding: bool = False, tangent_keep: float = 1.0) -> Projection:
+                decoupled_sliding: bool = False, tangent_keep: float = 1.0,
+                mode: str | None = None) -> Projection:
+        active_mode = self.mode if mode is None else mode
+        if active_mode not in DAT_MODES:
+            raise ValueError(f"Unknown DAT mode: {active_mode!r}")
+
         positions = torch.empty_like(current, memory_format=torch.contiguous_format)
         refresh_len = 2 if track_moved_from >= 0 else 1
         refresh = torch.empty(refresh_len, device=current.device, dtype=torch.int32)
@@ -744,7 +1650,118 @@ class DAT:
         vt_n = pairs.vertex_ids.numel()
         ee_n = pairs.edge_a.numel()
 
+        if active_mode == "iso_ogc":
+            self._ensure_ogc_buffers()
+        elif active_mode == "aniso_polydat":
+            self._ensure_poly_buffers()
+
         with wp.ScopedStream(warp_stream(current.device), sync_enter=False, sync_exit=False):
+            if active_mode == "iso_ogc":
+                self.launcher.launch(_init_ogc, len(current), [
+                    (proposed, wp.vec3), origin_arg, self._disp_wp,
+                    self._vert_bounds_wp, self._fractions_wp, self._min_safe_dist_wp, refresh])
+                if vt_n or ee_n:
+                    nf = len(self._faces_i32) if vt_n else 0
+                    ne = len(self._edges_i32) if ee_n else 0
+                    fb_wp = self._face_bounds_wp if vt_n else self._empty_bounds_wp
+                    eb_wp = self._edge_bounds_wp if ee_n else self._empty_bounds_wp
+                    self.launcher.launch(_build_prim_bounds, max(nf, ne), inputs=[
+                        origin_arg, self._disp_wp, self._faces_wp, self._edges_wp, fb_wp, eb_wp])
+                    max_threads = self.launcher.max_blocks * 256
+                    if vt_n:
+                        stride = min(vt_n, max_threads) if max_threads else vt_n
+                        self.launcher.launch(_vt_ogc, stride, inputs=[
+                            origin_arg, self._disp_wp, self._vert_bounds_wp, fb_wp, self._faces_wp,
+                            pairs.vertex_ids, pairs.face_ids,
+                            counts_arg, stride, self.gamma, self._min_safe_dist_wp])
+                    if ee_n:
+                        stride = min(ee_n, max_threads) if max_threads else ee_n
+                        self.launcher.launch(_ee_ogc, stride, inputs=[
+                            origin_arg, self._disp_wp, eb_wp, self._edges_wp,
+                            pairs.edge_a, pairs.edge_b,
+                            counts_arg, stride, self.gamma, self._min_safe_dist_wp])
+                    self.launcher.launch(_finalize_ogc_fractions, len(current), [
+                        self._disp_wp, self._min_safe_dist_wp, self._fractions_wp])
+                self.launcher.launch(_apply_truncation, len(current), [
+                    (snapshot.reference, wp.vec3), origin_arg, self._disp_wp, self._fractions_wp,
+                    self.radius, (positions, wp.vec3), self.radius * (1 - 1e-6),
+                    track_moved_from, refresh])
+                return Projection(positions, refresh)
+
+            if active_mode == "aniso_polydat":
+                self.launcher.launch(_init_polydat, len(current), [
+                    (proposed, wp.vec3), origin_arg, self._disp_wp, self._poly_d_proj_wp,
+                    self._vert_bounds_wp, self._fractions_wp,
+                    self._poly_t_iso_wp, self._poly_plane_count_wp,
+                    self._poly_oct_key_wp,
+                    self._poly_v_act_a_wp, self._poly_v_act_b_wp,
+                    self._poly_flag_a_wp, self._poly_flag_b_wp, refresh])
+                if vt_n or ee_n:
+                    nf = len(self._faces_i32) if vt_n else 0
+                    ne = len(self._edges_i32) if ee_n else 0
+                    fb_wp = self._face_bounds_wp if vt_n else self._empty_bounds_wp
+                    eb_wp = self._edge_bounds_wp if ee_n else self._empty_bounds_wp
+                    self.launcher.launch(_build_prim_bounds, max(nf, ne), inputs=[
+                        origin_arg, self._disp_wp, self._faces_wp, self._edges_wp, fb_wp, eb_wp])
+                    max_threads = self.launcher.max_blocks * 256
+                    vt_stride = min(vt_n, max_threads) if (vt_n and max_threads) else vt_n
+                    ee_stride = min(ee_n, max_threads) if (ee_n and max_threads) else ee_n
+
+                    # Deterministic multi-round Octant-Max cutting-plane + exact 3D Goldfarb-Idnani QP.
+                    # Ping-pong active vertex masks guarantee zero slot overflow & bit-for-bit determinism.
+                    v_in, v_out = self._poly_v_act_a_wp, self._poly_v_act_b_wp
+                    f_in, f_out = self._poly_flag_a_wp, self._poly_flag_b_wp
+                    for r in range(_POLY_MAX_ROUNDS):
+                        rec_iso = 1 if r == 0 else 0
+                        if vt_n:
+                            self.launcher.launch(_vt_select_polydat, vt_stride, inputs=[
+                                origin_arg, self._disp_wp, self._poly_d_proj_wp,
+                                self._vert_bounds_wp, fb_wp, self._faces_wp,
+                                pairs.vertex_ids, pairs.face_ids,
+                                counts_arg, vt_stride, self.gamma, rec_iso,
+                                v_in, f_in, self._fractions_wp, self._poly_oct_key_wp,
+                                v_out, f_out])
+                        if ee_n:
+                            self.launcher.launch(_ee_select_polydat, ee_stride, inputs=[
+                                origin_arg, self._disp_wp, self._poly_d_proj_wp,
+                                eb_wp, self._edges_wp,
+                                pairs.edge_a, pairs.edge_b,
+                                counts_arg, ee_stride, self.gamma, rec_iso,
+                                v_in, f_in, self._fractions_wp, self._poly_oct_key_wp,
+                                v_out, f_out])
+                        self.launcher.launch(_commit_and_solve_polydat, len(current), [
+                            (snapshot.reference, wp.vec3), origin_arg, self._disp_wp,
+                            self._faces_wp, self._edges_wp,
+                            pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b,
+                            self.gamma, self.radius, self.poly_iters, r,
+                            self._fractions_wp, self._poly_t_iso_wp,
+                            self._poly_oct_key_wp, self._poly_planes_wp, self._poly_plane_count_wp,
+                            v_in, f_in, v_out, f_out,
+                            self._poly_d_proj_wp, self._poly_stats_wp])
+                        v_in, v_out = v_out, v_in
+                        f_in, f_out = f_out, f_in
+
+                    # Final fixed-plane safety fuse ONLY if any vertex was still updated on the final round.
+                    if vt_n:
+                        self.launcher.launch(_vt_certify_polydat, vt_stride, inputs=[
+                            origin_arg, self._disp_wp, self._poly_d_proj_wp,
+                            self._vert_bounds_wp, fb_wp, self._faces_wp,
+                            pairs.vertex_ids, pairs.face_ids,
+                            counts_arg, vt_stride, self.gamma,
+                            v_in, f_in, self._fractions_wp])
+                    if ee_n:
+                        self.launcher.launch(_ee_certify_polydat, ee_stride, inputs=[
+                            origin_arg, self._disp_wp, self._poly_d_proj_wp,
+                            eb_wp, self._edges_wp,
+                            pairs.edge_a, pairs.edge_b,
+                            counts_arg, ee_stride, self.gamma,
+                            v_in, f_in, self._fractions_wp])
+                self.launcher.launch(_apply_truncation, len(current), [
+                    (snapshot.reference, wp.vec3), origin_arg, self._poly_d_proj_wp, self._fractions_wp,
+                    self.radius, (positions, wp.vec3), self.radius * (1 - 1e-6),
+                    track_moved_from, refresh])
+                return Projection(positions, refresh)
+
             if decoupled_sliding and (vt_n or ee_n):
                 self.launcher.launch(_init_projection_decoupled, len(current), [
                     (proposed, wp.vec3), origin_arg, self._disp_wp,

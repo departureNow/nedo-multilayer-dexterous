@@ -23,7 +23,7 @@ import torch
 import warp as wp
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade
 
-from paths import NEDO_ROOT, WORK_ROOT, DEX_ROOT, GAM_ROOT
+from paths import DEX_ROOT, GAM_ROOT, NEDO_ROOT, WORK_ROOT
 
 for p in (str(NEDO_ROOT), str(WORK_ROOT), str(DEX_ROOT), str(GAM_ROOT)):
     if p not in sys.path:
@@ -93,7 +93,9 @@ def _eval_hand_metrics_kernel(
         if pt[1] > 0.005 and wp.length_sq(n) > 0.25:
             gap = wp.dot(p - pt, n)
             if gap < body_radius:
-                fn = k_body * (body_radius - gap)
+                pen = body_radius - gap
+                # Exact NeDO quadratic contact force matching nedo/energy/contact.py:13: k * (pen / r) * pen
+                fn = k_body * (pen / wp.max(body_radius, 1.0e-6)) * pen
                 if c < rt_end:
                     if fn > f_rt:
                         f_rt = fn
@@ -140,12 +142,13 @@ def _update_pinch_and_mu_kernel(
     step_pen_vcount: wp.array[int],
     max_pen_vcount: wp.array[int],
     fn_hist: wp.array[float],
+    fn_pinch_hist: wp.array2d[float],
     pinch_hist: wp.array2d[float],
 ):
-    """P0 Bidirectional Closed-Loop Admittance Pinch Controller using true opposing-jaw force
-    F_pinch = min(F_thumb, F_fingers):
+    """P0 Bidirectional Closed-Loop Admittance Pinch Controller using exact NeDO quadratic
+    opposing-jaw force F_pinch = min(F_thumb, F_fingers):
       - Automatically re-tightens in mid-air if thick multi-layer cloth thins under gravity;
-      - Smoothly backs off if total load exceeds safety cap (prevents 500N over-jamming);
+      - Smoothly backs off if single-hand load exceeds safety cap;
       - Releases immediately when r_cmd / l_cmd opens (0.0N zero sticking).
     """
     pv = step_pen_vcount[0]
@@ -156,37 +159,47 @@ def _update_pinch_and_mu_kernel(
     fn_l_tot = fn_4[2] + fn_4[3]
     fn_r_pinch = wp.min(fn_4[0], fn_4[1])
     fn_l_pinch = wp.min(fn_4[2], fn_4[3])
+    fn_r_max = wp.max(fn_4[0], fn_4[1])
+    fn_l_max = wp.max(fn_4[2], fn_4[3])
 
     if step_idx > 0:
         fn_hist[step_idx - 1] = fn_r_tot + fn_l_tot
+        fn_pinch_hist[step_idx - 1, 0] = fn_r_pinch
+        fn_pinch_hist[step_idx - 1, 1] = fn_l_pinch
 
     r_cmd = r_cmd_arr[step_idx]
     l_cmd = l_cmd_arr[step_idx]
     rp = pinch_act[0]
     lp = pinch_act[1]
     if fn_limit > 0.0:
-        f_tgt = 0.90 * fn_limit       # Target per-side opposing pinch force (engages ~3.0cm Capstan grip during peel!)
-        f_safe = 3.00 * fn_limit      # Safety cap against over-compression jamming (195N)
-        inv_tgt = 1.0 / wp.max(f_tgt, 1.0)
+        f_tgt = 0.90 * fn_limit               # Target per-hand true opposing pinch force (N)
+        f_hold = wp.max(5.50 * f_tgt, 24.0)   # Halt closing only on true 1-sided jam (99N at fn=20N, never blocks 8-12L tabletop scoop!)
+        f_safe = wp.max(7.00 * f_tgt, 40.0)   # Gentle relief cap (126N at fn=20N) without ever dropping thick stacks
+        rt_tgt = wp.sqrt(wp.max(f_tgt, 0.25))
+        inv_rt = 1.0 / rt_tgt
 
-        # Right hand bidirectional admittance
+        # Right hand feedback-linearized bidirectional admittance + 1-sided anti-wedge guard
         if r_cmd <= 0.05 or r_cmd < rp - 0.02:
             rp = r_cmd
         elif fn_r_tot > f_safe:
-            rp = wp.max(0.35, rp - 0.008)
+            rp = wp.max(0.55, rp - 0.003)
         else:
-            err_r = f_tgt - fn_r_pinch
-            dp_r = wp.clamp(0.015 * err_r * inv_tgt, -0.004, 0.015)
+            err_r = rt_tgt - wp.sqrt(wp.max(fn_r_pinch, 0.0))
+            dp_r = wp.clamp(0.012 * err_r * inv_rt, -0.003, 0.012)
+            if dp_r > 0.0 and fn_r_max > f_hold:
+                dp_r = 0.0
             rp = wp.clamp(rp + dp_r, 0.0, r_cmd)
 
-        # Left hand bidirectional admittance
+        # Left hand feedback-linearized bidirectional admittance + 1-sided anti-wedge guard
         if l_cmd <= 0.05 or l_cmd < lp - 0.02:
             lp = l_cmd
         elif fn_l_tot > f_safe:
-            lp = wp.max(0.35, lp - 0.008)
+            lp = wp.max(0.55, lp - 0.003)
         else:
-            err_l = f_tgt - fn_l_pinch
-            dp_l = wp.clamp(0.015 * err_l * inv_tgt, -0.004, 0.015)
+            err_l = rt_tgt - wp.sqrt(wp.max(fn_l_pinch, 0.0))
+            dp_l = wp.clamp(0.012 * err_l * inv_rt, -0.003, 0.012)
+            if dp_l > 0.0 and fn_l_max > f_hold:
+                dp_l = 0.0
             lp = wp.clamp(lp + dp_l, 0.0, l_cmd)
     else:
         rp = r_cmd
@@ -354,7 +367,21 @@ def extract_gam_keypoints(
     return pts, vids
 
 
-def _eval_fold_segment(tau: float, ready, app, touch, peel, up, over, lift_release: bool = False):
+def _eval_fold_segment(
+    tau: float,
+    ready,
+    app,
+    touch,
+    peel,
+    up,
+    over,
+    lift_release: bool = False,
+    touch_close=None,
+    carry_dur: float = 1.00,
+):
+    tc = touch if touch_close is None else touch_close
+    t_carry_end = 1.45 + carry_dur
+    t_rel_end = t_carry_end + 0.30
     if tau < 0.40:
         u = smoothstep5(tau / 0.40)
         return (1 - u) * ready + u * app, 0.0
@@ -363,16 +390,16 @@ def _eval_fold_segment(tau: float, ready, app, touch, peel, up, over, lift_relea
         return (1 - u) * app + u * touch, 0.0
     elif tau < 1.05:
         u = smoothstep5((tau - 0.70) / 0.35)
-        return touch.copy(), u
+        return (1 - u) * touch + u * tc, u
     elif tau < 1.45:
         u = smoothstep5((tau - 1.05) / 0.40)
-        return (1 - u) * touch + u * peel, 1.0
-    elif tau < 2.45:
-        u = smoothstep5((tau - 1.45) / 1.00)
+        return (1 - u) * tc + u * peel, 1.0
+    elif tau < t_carry_end:
+        u = smoothstep5((tau - 1.45) / carry_dur)
         p = ((1 - u) ** 2) * peel + (2 * u * (1 - u)) * up + (u ** 2) * over
         return p, 1.0
-    elif tau < 2.75:
-        u = smoothstep5((tau - 2.45) / 0.30)
+    elif tau < t_rel_end:
+        u = smoothstep5((tau - t_carry_end) / 0.30)
         if lift_release:
             # For thick 4-layer stacks: open fingers cleanly in place while lifting vertically (+4cm), zero lateral snag!
             return over + np.array([0.0, 0.040 * u, 0.0]), 1.0 - u
@@ -384,7 +411,7 @@ def _eval_fold_segment(tau: float, ready, app, touch, peel, up, over, lift_relea
         return over + slide + np.array([0.0, 0.018 * u, 0.0]), 1.0 - u
     else:
         # Lift straight up +14cm from released position, then glide smoothly to ready (zero corner snag!)
-        u = smoothstep5((tau - 2.75) / 0.75)
+        u = smoothstep5(min(1.0, (tau - t_rel_end) / 0.75))
         if lift_release:
             p_start = over + np.array([0.0, 0.040, 0.0])
         else:
@@ -575,9 +602,12 @@ def plan_gam_trajectories(
 
     elif fold_type == "trousers":
         # 2-phase DexGarmentLab standard trousers fold (trousers laid horizontally along X after rot_y=90):
-        #   Phase 1: Bimanual fold front leg (-Z side: front_waist + front_cuff) onto back leg (+Z side)
-        #   Phase 2: Single-hand fold stacked cuffs over to waist
-        total_time = 8.3
+        #   Phase 1: Bimanual fold front leg (-Z side: front_waist + front_cuff) onto back leg (+Z side) [0.4..3.9s]
+        #   Phase 2: Single-hand fold stacked 4-layer cuffs over 0.73m to waist with carry_dur=1.80s [3.9..8.2s]
+        #            so peak horizontal hand speed stays <= 0.76 m/s (3.8mm/step < 4.5mm body_contact_radius, zero tunneling!)
+        p2_carry_dur = 1.80
+        p2_end = 3.9 + 2.50 + p2_carry_dur  # 8.2s
+        total_time = p2_end + 0.90          # 9.1s
         n_steps = int(round(total_time / dt))
         p_lw, p_lc = gam_pts["L_waist"], gam_pts["L_cuff"]
         p_rw, p_rc = gam_pts["R_waist"], gam_pts["R_cuff"]
@@ -617,11 +647,11 @@ def plan_gam_trajectories(
         R_up1    = np.array([0.5 * (fr_x + br_x), up1_y, 0.5 * (fr_z + br_z)])
         R_over1  = np.array([br_x, 0.120, br_z])
 
-        # Phase 2: Single-hand edge-normal grasp across the -X (or +X) free cuff boundary (yaw = ±pi/2):
-        # Anchor p2_src_x directly to the deterministic free cuff edge (x_min + 1.8cm) so all 4 wide level
-        # fingers ALWAYS descend 1.5cm outside the free cuff edge along the tabletop (Y ≈ 0.2cm) and sweep
-        # underneath ALL 4 stacked layers; offset z_back_mid by -0.075 so the 4-finger centroid (+3.0cm in Z)
-        # sits dead-center on the aligned double-leg overlap for both wide (PL_001) and slim (PL_003) trousers!
+        # Phase 2: Single-hand outside-descend + inward-scoop-close across the 4-layer free cuff boundary (yaw = ±pi/2):
+        # 1) Descend open at p2_touch_x = edge ± 4mm so open 4 fingers land 2.0cm OUTSIDE all 4 stacked layers on the
+        #    bare tabletop (never squashing overhanging front_leg!), while thumb rests 3.2cm inside as an anvil.
+        # 2) Glide wrist 2.4cm inward during close (p2_touch_x -> p2_close_x = edge ± 28mm): 4 fingers sweep +4.6cm
+        #    along the tabletop cleanly underneath ALL 4 layers to 2.7cm inside while thumb stays stationary (+3.2->+2.4cm)!
         z_back_outer = 0.5 * (float(b_left[2]) + float(b_right[2]))
         z_back_mid = z_back_outer - 0.075
         leg_len = abs(br_x - bl_x)
@@ -629,16 +659,19 @@ def plan_gam_trajectories(
         x_lo = float(settled_np[:, 0].min()) if settled_np is not None else min(float(b_left[0]), float(f_left[0]))
         x_hi = float(settled_np[:, 0].max()) if settled_np is not None else max(float(b_right[0]), float(f_right[0]))
         if cuff_is_right:
-            p2_src_x = x_hi - 0.018
+            p2_touch_x = x_hi - 0.004
+            p2_close_x = x_hi - 0.028
             p2_dst_x = float(b_left[0]) + 0.025
         else:
-            p2_src_x = x_lo + 0.018
+            p2_touch_x = x_lo + 0.004
+            p2_close_x = x_lo + 0.028
             p2_dst_x = float(b_right[0]) - 0.025
 
-        H_app2   = np.array([p2_src_x, 0.180, z_back_mid])
-        H_touch2 = np.array([p2_src_x, 0.007, z_back_mid])
-        H_peel2  = np.array([p2_src_x, 0.165, z_back_mid])
-        H_up2    = np.array([0.5 * (p2_src_x + p2_dst_x), up2_y, z_back_mid])
+        H_app2   = np.array([p2_touch_x, 0.180, z_back_mid])
+        H_touch2 = np.array([p2_touch_x, 0.013, z_back_mid])
+        H_close2 = np.array([p2_close_x, 0.013, z_back_mid])
+        H_peel2  = np.array([p2_close_x, 0.165, z_back_mid])
+        H_up2    = np.array([0.5 * (p2_close_x + p2_dst_x), up2_y, z_back_mid])
         H_over2  = np.array([p2_dst_x, 0.145, z_back_mid])
 
         R_pos = np.zeros((n_steps, 3), dtype=np.float64)
@@ -657,21 +690,27 @@ def plan_gam_trajectories(
             if t < 0.4:
                 ph = 0
             elif t < 3.9:
-                lp, lc = _eval_fold_segment(t - 0.4, L_ready, L_app1, L_touch1, L_peel1, L_up1, L_over1)
-                rp, rc = _eval_fold_segment(t - 0.4, R_ready, R_app1, R_touch1, R_peel1, R_up1, R_over1)
+                lp, lc = _eval_fold_segment(t - 0.4, L_ready, L_app1, L_touch1, L_peel1, L_up1, L_over1, lift_release=True)
+                rp, rc = _eval_fold_segment(t - 0.4, R_ready, R_app1, R_touch1, R_peel1, R_up1, R_over1, lift_release=True)
                 ph = 1
-            elif t < 7.4:
+            elif t < p2_end:
                 if cuff_is_right:
-                    rp, rc = _eval_fold_segment(t - 3.9, R_ready, H_app2, H_touch2, H_peel2, H_up2, H_over2)
+                    rp, rc = _eval_fold_segment(
+                        t - 3.9, R_ready, H_app2, H_touch2, H_peel2, H_up2, H_over2,
+                        lift_release=True, touch_close=H_close2, carry_dur=p2_carry_dur,
+                    )
                     ry = -0.5 * np.pi
                 else:
-                    lp, lc = _eval_fold_segment(t - 3.9, L_ready, H_app2, H_touch2, H_peel2, H_up2, H_over2)
+                    lp, lc = _eval_fold_segment(
+                        t - 3.9, L_ready, H_app2, H_touch2, H_peel2, H_up2, H_over2,
+                        lift_release=True, touch_close=H_close2, carry_dur=p2_carry_dur,
+                    )
                     ly = +0.5 * np.pi
                 ph = 2
             else:
                 ph = 4
-            rp[1] = max(rp[1], 0.007 + 0.004 * (1.0 - rc))
-            lp[1] = max(lp[1], 0.007 + 0.004 * (1.0 - lc))
+            rp[1] = max(rp[1], 0.013 + 0.006 * (1.0 - rc))
+            lp[1] = max(lp[1], 0.013 + 0.006 * (1.0 - lc))
             R_pos[s], L_pos[s] = rp, lp
             R_pinch[s], L_pinch[s] = rc, lc
             R_yaw[s], L_yaw[s] = ry, ly
@@ -835,7 +874,10 @@ def main():
     parser.add_argument("--mu-pinch", type=float, default=0.0, help="Override active pinch friction coefficient")
     parser.add_argument("--wide-pinch", action="store_true", default=None)
     parser.add_argument("--five-finger", action="store_true", help="Enable Mode A: 5-finger coplanar wide pinch")
-    parser.add_argument("--fn-limit", type=float, default=0.0, help="Force-limited pinch stop threshold per hand in Newtons (0=off)")
+    parser.add_argument("--fn-limit", type=float, default=0.0, help="Force-limited opposing pinch target per hand in Newtons (0=off)")
+    parser.add_argument("--k-body", type=float, default=0.0, help="Override body_contact_stiffness N/m (0=preset default)")
+    parser.add_argument("--k-cloth", type=float, default=0.0, help="Override cloth_contact_stiffness N/m (0=auto proportional to k_body)")
+    parser.add_argument("--body-radius", type=float, default=0.0, help="Override body_contact_radius in meters (0=preset default)")
     parser.add_argument("--fast-gpu", action="store_true", help="Enable zero-sync GPU FK + 5-group BVH + static table + GPU metrics")
     parser.add_argument("--iters-low", type=int, default=0, help="Adaptive low-iteration CUDA graph count during non-contact phases (0=off)")
     parser.add_argument("--no-body-ccd", action="store_true", help="Disable intra-iteration body ray-cast CCD for ablation")
@@ -885,10 +927,13 @@ def main():
         five_finger = bool(args.five_finger)
         fn_limit = args.fn_limit
         mat = Material(density=0.28, tri_ke=22.0, tri_ka=38.0, edge_ke=2.0e-3, friction=mu_pinch, cloth_friction=0.60)
+        kb_eff = args.k_body if args.k_body > 0 else 900.0
+        kc_eff = args.k_cloth if args.k_cloth > 0 else (300.0 * (kb_eff / 900.0))
         phys = PhysicsConfig(
             dt=1.0 / hz, gravity=9.81, damping_rate=10.0,
-            body_contact_radius=0.0045, body_contact_stiffness=900.0,
-            cloth_contact_radius=0.0022, cloth_contact_stiffness=300.0,
+            body_contact_radius=args.body_radius if args.body_radius > 0 else 0.0045,
+            body_contact_stiffness=kb_eff,
+            cloth_contact_radius=0.0022, cloth_contact_stiffness=kc_eff,
             friction_eps=0.010,
         )
         solv = SolverConfig(iterations=iters, cuda_graph=True, reuse_contacts=True, dat=True, query_radius=0.014, dat_gamma=0.85, filter_rings=2)
@@ -903,7 +948,8 @@ def main():
         mat = Material(density=0.35, tri_ke=65.0, tri_ka=120.0, edge_ke=6.0e-3, friction=mu_pinch, cloth_friction=0.50)
         phys = PhysicsConfig(
             dt=1.0 / hz, gravity=9.81, damping_rate=12.0,
-            body_contact_radius=0.0045, body_contact_stiffness=550.0,
+            body_contact_radius=args.body_radius if args.body_radius > 0 else 0.0045,
+            body_contact_stiffness=args.k_body if args.k_body > 0 else 550.0,
             cloth_contact_radius=0.0022, cloth_contact_stiffness=75.0,
             friction_eps=0.010,
         )
@@ -944,7 +990,7 @@ def main():
             torch.as_tensor(l_thumb_f + n_tv + n_rv, dtype=torch.int32, device=device),
             torch.as_tensor(l_other_f + n_tv + n_rv, dtype=torch.int32, device=device),
         ]
-        group_slots = [1, 1, 2, 1, 2]
+        group_slots = [1, 2, 4, 2, 4]
         static_comps = {0}
         body_mu = [1.0, mu_pinch, mu_pinch, mu_pinch, mu_pinch]
     else:
@@ -1036,6 +1082,7 @@ def main():
         max_deep_pen_t = torch.zeros(1, dtype=torch.float32, device=device)
         ph_max_y_t = torch.zeros(5, dtype=torch.float32, device=device)
         fn_hist_t = torch.zeros(n_steps, dtype=torch.float32, device=device)
+        fn_pinch_hist_t = torch.zeros((n_steps, 2), dtype=torch.float32, device=device)
         pinch_hist_t = torch.zeros((n_steps, 2), dtype=torch.float32, device=device)
 
         fn_4_wp = from_torch(fn_4_t)
@@ -1045,6 +1092,7 @@ def main():
         max_deep_pen_wp = from_torch(max_deep_pen_t)
         ph_max_y_wp = from_torch(ph_max_y_t)
         fn_hist_wp = from_torch(fn_hist_t)
+        fn_pinch_hist_wp = from_torch(fn_pinch_hist_t)
         pinch_hist_wp = from_torch(pinch_hist_t)
         body_mu_wp = from_torch(solver._body_mu_t)
 
@@ -1073,7 +1121,7 @@ def main():
                         int(s), R_pinch_wp, L_pinch_wp, float(fn_limit), float(mu_pinch),
                         int(rf_end), int(n_comp),
                         fn_4_wp, pinch_act_wp, body_mu_wp,
-                        step_pen_vc_wp, max_pen_vc_wp, fn_hist_wp, pinch_hist_wp,
+                        step_pen_vc_wp, max_pen_vc_wp, fn_hist_wp, fn_pinch_hist_wp, pinch_hist_wp,
                     ],
                     device=wp_dev,
                 )
@@ -1112,19 +1160,31 @@ def main():
         # Record final step's Fn & pen_vcount
         with wp.ScopedStream(warp_stream(device), sync_enter=False, sync_exit=False):
             fn_hist_t[n_steps - 1] = fn_4_t[0] + fn_4_t[1] + fn_4_t[2] + fn_4_t[3]
+            fn_pinch_hist_t[n_steps - 1, 0] = torch.minimum(fn_4_t[0], fn_4_t[1])
+            fn_pinch_hist_t[n_steps - 1, 1] = torch.minimum(fn_4_t[2], fn_4_t[3])
             max_pen_vc_t[0] = torch.maximum(max_pen_vc_t[0], step_pen_vc_t[0])
         torch.cuda.synchronize()
         sim_wall_s = time.perf_counter() - t_wall0
 
         arr_c = saved_cloth_gpu.detach().cpu().numpy()
         fn_hist_np = fn_hist_t.detach().cpu().numpy()
+        fn_pinch_hist_np = fn_pinch_hist_t.detach().cpu().numpy()
         pinch_hist_np = pinch_hist_t.detach().cpu().numpy()
         ph_my_np = ph_max_y_t.detach().cpu().numpy()
         ph_my = {1: float(ph_my_np[1]), 2: float(ph_my_np[2]), 3: float(ph_my_np[3])}
         max_pen_vcount = int(max_pen_vc_t.item())
         max_deep_pen_mm = float(max_deep_pen_t.item())
         saved_ph = [int(phase[s]) for s in save_steps]
-        saved_fn = [float(fn_hist_np[s]) for s in save_steps]
+        saved_fn_tot = [float(fn_hist_np[s]) for s in save_steps]
+        saved_fn_pinch = fn_pinch_hist_np[save_steps].astype(np.float32)  # (F, 2): [R_pinch, L_pinch]
+        saved_fn = [float(max(saved_fn_pinch[k, 0], saved_fn_pinch[k, 1])) for k in range(len(save_steps))]
+        active_r = fn_pinch_hist_np[:, 0][fn_pinch_hist_np[:, 0] > 0.2]
+        active_l = fn_pinch_hist_np[:, 1][fn_pinch_hist_np[:, 1] > 0.2]
+        med_pinch_r = float(np.median(active_r)) if len(active_r) else 0.0
+        med_pinch_l = float(np.median(active_l)) if len(active_l) else 0.0
+        peak_pinch_r = float(fn_pinch_hist_np[:, 0].max())
+        peak_pinch_l = float(fn_pinch_hist_np[:, 1].max())
+        peak_tot_4ch = float(fn_hist_np.max())
         mean_ms = (sim_wall_s * 1000.0) / max(n_steps, 1)
         mean_fps = 1000.0 / max(mean_ms, 1e-3)
         saved_fps = [mean_fps] * len(save_steps)
@@ -1154,29 +1214,41 @@ def main():
         final_max_y_cm = float(arr_c[-1, :, 1].max() * 100.0)
         jitter_mm = float(settle_acc.mean())
         lift_str = " ".join(f"P{p}={ph_my[p]*100:.1f}cm" for p in active_phases)
-        # Audit release-tail contact force across every active phase (tau in [2.90, 3.45]s must be free of sticking!)
+        # Audit release-tail contact force across every active phase (last 0.55s of each phase, after opening completes!)
         rel_tail_max_fn = 0.0
         for p_idx in active_phases:
-            t_p0 = 0.4 + (p_idx - 1) * 3.5
-            s_a = min(n_steps - 1, int(round((t_p0 + 2.90) * hz)))
-            s_b = min(n_steps, int(round((t_p0 + 3.45) * hz)))
-            if s_b > s_a:
+            p_mask = np.where(phase == p_idx)[0]
+            if len(p_mask) > 0:
+                s_end = int(p_mask[-1]) + 1
+                s_a = max(int(p_mask[0]), s_end - int(round(0.60 * hz)))
+                s_b = max(s_a + 1, s_end - int(round(0.05 * hz)))
                 rel_tail_max_fn = max(rel_tail_max_fn, float(fn_hist_np[s_a:s_b].max()))
+        # Strict anti-false-green acceptance gate:
+        #   - Trousers MUST converge on BOTH X (4-layer cuff fold) and Z (2-leg fold), preventing bottom-leg drop!
+        #   - Strict release-tail (<1.0 N), visual penetration (<=5v & <4.5mm), and anti-jamming cap (<80 N 4ch).
+        if fold_type == "trousers":
+            fold_ok = (sx1 / max(sx0, 1e-6) <= 0.70) and (sz1 / max(sz0, 1e-6) <= 0.88) and (area_reduce_pct >= 55.0)
+        else:
+            fold_ok = area_reduce_pct >= 35.0
+        jam_cap = max(10.0 * fn_limit, 80.0) if fn_limit > 0.0 else 400.0
         passed = (
             shatter_end == 0
-            and saved_fn[-1] < 0.05
-            and rel_tail_max_fn < 15.0
+            and saved_fn_tot[-1] < 0.05
+            and rel_tail_max_fn < 1.0
+            and peak_tot_4ch < jam_cap
             and all(ph_my[p] >= 0.08 for p in active_phases)
-            and area_reduce_pct >= 35.0
-            and final_max_y_cm < 16.0
-            and max_pen_vcount <= 20
+            and fold_ok
+            and final_max_y_cm < 14.0
+            and max_pen_vcount <= 5
+            and max_deep_pen_mm < 4.5
         )
         print(
             f"[SUMMARY {tag}] PASS={passed} | Wall={sim_wall_s:.2f}s | StepFPS={mean_fps:.1f} ({mean_ms:.2f}ms/step, low={low_steps}/{n_steps}) | "
             f"RealTime={rt_factor:.2f}x ({vid_fps:.1f} sim-fps@30Hz) | "
             f"Span {sx0:.3f}x{sz0:.3f}m -> {sx1:.3f}x{sz1:.3f}m (Area-{area_reduce_pct:.1f}%) | "
             f"LiftMaxY {lift_str} | "
-            f"FinalMaxY={final_max_y_cm:.1f}cm | FinalFn={saved_fn[-1]:.2f}N | RelTailFn={rel_tail_max_fn:.1f}N | Jitter={jitter_mm:.3f}mm | "
+            f"PinchFn Med(R/L)={med_pinch_r:.2f}/{med_pinch_l:.2f}N Peak(R/L)={peak_pinch_r:.2f}/{peak_pinch_l:.2f}N (Tot4chMax={peak_tot_4ch:.1f}N) | "
+            f"FinalMaxY={final_max_y_cm:.1f}cm | FinalFn={saved_fn_tot[-1]:.2f}N | RelTailFn={rel_tail_max_fn:.2f}N | Jitter={jitter_mm:.3f}mm | "
             f"EndShatter={shatter_end} | VisPen(>0.5mm)={max_pen_vcount}v/{max_deep_pen_mm:.2f}mm",
             flush=True,
         )
@@ -1200,7 +1272,12 @@ def main():
                 "area_reduce_pct": float(area_reduce_pct),
                 "lift_max_y_cm": {f"P{p}": float(ph_my[p] * 100.0) for p in active_phases},
                 "final_max_y_cm": final_max_y_cm,
-                "final_fn_n": float(saved_fn[-1]),
+                "pinch_fn_med_r_n": med_pinch_r,
+                "pinch_fn_med_l_n": med_pinch_l,
+                "pinch_fn_peak_r_n": peak_pinch_r,
+                "pinch_fn_peak_l_n": peak_pinch_l,
+                "tot_4ch_peak_fn_n": peak_tot_4ch,
+                "final_fn_n": float(saved_fn_tot[-1]),
                 "rel_tail_max_fn_n": float(rel_tail_max_fn),
                 "jitter_mm": jitter_mm,
                 "end_shatter": shatter_end,
@@ -1217,6 +1294,8 @@ def main():
             cloth=arr_c,
             phase=np.asarray(saved_ph, dtype=np.int32),
             fn=np.asarray(saved_fn, dtype=np.float32),
+            fn_pinch=saved_fn_pinch,
+            fn_tot_4ch=np.asarray(saved_fn_tot, dtype=np.float32),
             fps=np.asarray(saved_fps, dtype=np.float32),
             mean_fps=np.float32(mean_fps),
             total_time=np.float32(total_time),
@@ -1283,14 +1362,17 @@ def main():
         gap = ((solver.state.positions.unsqueeze(1) - pts) * nrms).sum(dim=-1)
         hand_mask = (pts[:, :, 1] > 0.005) & (nrms.norm(dim=-1) > 0.5)
         is_hand = hand_mask & (gap < phys.body_contact_radius)
-        fn_elem = phys.body_contact_stiffness * (phys.body_contact_radius - gap).clamp_min(0.0) * is_hand.float()
-        fn_hands = float(fn_elem.sum().item())
-        if fn_limit > 0.0:
-            # Separate per-hand normal load by proximity to R_pos vs L_pos (fast & exact)
-            d_r = (pts - torch.as_tensor(R_pos[s], dtype=torch.float32, device=device)).norm(dim=-1)
-            d_l = (pts - torch.as_tensor(L_pos[s], dtype=torch.float32, device=device)).norm(dim=-1)
-            fn_r_prev = float(fn_elem[d_r <= d_l].sum().item())
-            fn_l_prev = float(fn_elem[d_l < d_r].sum().item())
+        pen = (phys.body_contact_radius - gap).clamp_min(0.0)
+        # Exact NeDO quadratic contact force matching nedo/energy/contact.py:13
+        fn_elem = phys.body_contact_stiffness * (pen / max(phys.body_contact_radius, 1e-6)) * pen * is_hand.float()
+        # Per-vertex deduplicated 4-channel opposing pinch force
+        f_rt = fn_elem[:, 1:rt_end].max(dim=1).values.sum() if rt_end > 1 else torch.tensor(0.0, device=device)
+        f_rf = fn_elem[:, rt_end:rf_end].max(dim=1).values.sum() if rf_end > rt_end else torch.tensor(0.0, device=device)
+        f_lt = fn_elem[:, rf_end:lt_end].max(dim=1).values.sum() if lt_end > rf_end else torch.tensor(0.0, device=device)
+        f_lf = fn_elem[:, lt_end:].max(dim=1).values.sum() if fn_elem.shape[1] > lt_end else torch.tensor(0.0, device=device)
+        fn_r_prev = float(torch.minimum(f_rt, f_rf).item())
+        fn_l_prev = float(torch.minimum(f_lt, f_lf).item())
+        fn_hands = max(fn_r_prev, fn_l_prev)
         # True visual-surface penetration: col_verts sits +col_margin outside vis_verts, so gap_vis = gap + col_margin
         gap_vis = gap + col_margin
         pen_vis = is_hand & (gap_vis < -0.0005)

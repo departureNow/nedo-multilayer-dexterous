@@ -11,7 +11,7 @@ import yaml
 
 from examples.scenes import generated_scene
 from nedo.collision.joint import JointBodyConfig
-from nedo.collision.topology import morton_mesh_permutation
+from nedo.collision.topology import morton_mesh_permutation, weld_stitched_cloth
 from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config, resolve_device
 from nedo.energy import StitchEnergy
 from nedo.model import ModelBuilder, TetModelBuilder
@@ -20,6 +20,35 @@ from nedo.scene import Scene
 from nedo.solver.joint_body import JointBody
 from nedo.solver.solver import Solver
 from nedo.state import Control, State
+
+
+def weld_scene_stitches(scene: Scene):
+    """Topologically weld zero-rest-length cloth stitches into a single conforming mesh."""
+    if scene.tets is not None or not scene.stitch_indices.numel():
+        return None
+    w = weld_stitched_cloth(
+        scene.rest,
+        scene.positions,
+        scene.velocity,
+        scene.faces,
+        scene.stitch_indices,
+        scene.stitch_ratios,
+        attachment_ids=scene.attachment_ids,
+        pin_mask=scene.pin_mask,
+        components=scene.components,
+    )
+    scene.rest = w["rest"]
+    scene.positions = w["positions"]
+    scene.velocity = w["velocity"]
+    scene.faces = w["faces"]
+    scene.rest_triangles = w["rest_triangles"]
+    if w["pin_mask"] is not None:
+        scene.pin_mask = w["pin_mask"]
+    scene.components = w["components"]
+    scene.attachment_ids = w["attachment_ids"]
+    scene.stitch_indices = w["stitch_indices"]
+    scene.stitch_ratios = w["stitch_ratios"]
+    return w
 
 
 def reorder_scene(scene: Scene):
@@ -45,6 +74,8 @@ def reorder_scene(scene: Scene):
             scene.skin_tets = inv_perm[scene.skin_tets].contiguous()
     else:
         scene.faces = inv_perm[scene.faces][elem_order].contiguous()
+        if getattr(scene, "rest_triangles", None) is not None:
+            scene.rest_triangles = scene.rest_triangles[elem_order].contiguous()
     if scene.stitch_indices.numel():
         scene.stitch_indices = inv_perm[scene.stitch_indices].contiguous()
     if scene.attachment_ids.numel():

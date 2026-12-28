@@ -223,3 +223,23 @@
 - **交错式图一致边长有界非撕裂 BodyDAT + 随动局部 CFL 子步**：布料先让步、人体后推进，48 轮精确二次根边长松弛捕获于单次 `torch.cuda.CUDAGraph`（$\eta=0.25$）。
 - **全量 A/B 验收**：`kick 1×/1.5×/2×` 全程 `BodyTri=0 / sh1=0 / finLag=0.0mm`（`kick 2×` 最大滞后 `1728.6 → 2.5 mm`、`BStr 213× → 1.13×`）；`sprint 10/20 m/s` 全程 **`Self=0/0, BodyTri=0, InV=0`**（`sprint 20 m/s` 滞后 `11331 → 130.7(fin 4.9) mm`、`BStr 5137× → 1.49×`、`3.1 → 38.0 FPS`）；Part B 揉团保持 **`0/0/0` 零退化（52.5 / 55.7 FPS）**。
 - **Isaac Sim RTX + DLSS 电影级渲染**：单次启动导出渲染 `sprint_20ms`（0.4× 慢动作）、`kick_2x`（0.5× 慢动作）与 `crumple_tshirt`（0.5× 慢动作）三部 `1920×720 @ 30fps` 对比视频与核验抽帧图，并同步推送至公开仓库。
+
+## Stage 29B–32　安全域、真实力控与回归口径
+
+| 阶段 | 改动与实验结论 |
+|---|---|
+| 29B | 在同一 NeDO 求解链比较 Iso-OGC、Iso-DAT 与 Aniso-PolyDAT。通过双层夹布与绕柱测切向锁定，高速着装人体测跟随滞后与穿透，揉团释放测自交。三场景早期消融 JSON 保存在 `outputs/polydat_ablation/scene*/`。 |
+| 29C | 圆柱密集半空间使固定槽位溢出，回退到标量截断后布片卡住。两阶段增量投影回收活跃约束，再收集违规平面。人体基准改用一环过滤并恢复手部碰撞，冲刺自交清零；飞踢仍有 426 对裁片搭接，推动后续焊缝修复。 |
+| 29D | v3b 用 24 方向分箱选择最违规切割平面，3D Goldfarb–Idnani 有效集至多保留三条独立紧约束。绕柱 48 帧峰值拉伸降至 1.61×。Kick 的 791/791 条拼缝完成共形焊接，保留裁片静止度量。人体桥接子组件，按全图双遍 BFS 直径估计确定松弛轮数；子步同时考虑局部运动和布相对人体的惯性位移。1.5× 飞踢三种模式均为 Self=0/0、BodyTri=0、InV=0；20 m/s 冲刺的 Aniso 峰值人体滞后仍有 82.2 mm。 |
+| 30B | 冲刺、飞踢、T 恤揉团延至 3.20–3.60 s，相机在静止段锁定。零空气阻力下，末段速度分别约 168.3、25.0、4.9 mm/s。几何审计通过时，布仍可低频摆动。渲染端关闭时间线循环，延长结束时间以消除末帧鬼影。 |
+| 31 | XHand 按二次接触势的导数计算法向力，单手对向力取两侧较小值。TNLC_042 低力叠衣实测 3.58 N；另对毛巾、海绵、弹性兔、木块、金属罐分别测提起、悬停与释放，Stage 32 复验的悬停竖直力/重量为 0.953–1.017。 |
+| 31B | 在卫衣、短袖、外套、背心、长裤和连衣裙上验证约 3.6 N 的低力配置。PL_001 当时按旧门限通过，仍有 8 个视觉穿透顶点、最大 3.81 mm，触发 Stage 32 对轨迹与门限的重审。 |
+| 32 | 同步手–布与层间刚度、启用 CCD、分组接触候选和迭代刷新；长裤改用外侧内铲、垂直释放并降低摆渡速度。六组通过：核心单测、十件衣物、2–12 层抓举、五种单手物体、尖锥与锐边、高速人体与揉团。十件衣物回归使用 20 N 控制上限。 |
+
+原始对照与诊断图按实验保留；29B 三场景归档与 29D 同规模计时属于不同批次。[消融数据](../nedo-rigid-elastic/outputs/polydat_ablation/) · [绕柱对照](figures/fig1_scene1_tangential_locking.png) · [同规模计时](figures/fig5_same_scale_fps.png) · [飞踢静置](figures/kick_2x_settle_isaac_rtx_verify.png) · [力控诊断](figures/xhand_true_force_diagnostics.png) · [长裤关键帧](figures/07_trousers_pl001_isaac_keyframes.png)
+
+## Contact-OGC-NeDO Stage XIV–XV
+
+**XIV，方案阶段。** 从局部块下降在刚–布–软夹层中的穿膜与锁定出发，设计双向点面与边接触图、局部对角预条件、可微法向正交 OGC 与变分训练。规划中包含侧夹、刚体在下和跨构型训练。[交互方案](contact_ogc_nedo_proposal.html)
+
+**XV，实证阶段。** 在刚体在上的 314 节点构型，用 4×H20 比较四种约 12–13 万参数的骨干。冷启动先后暴露停滞、上漂和跨步梯度捷径。正式训练采用 L-BFGS 蒸馏、步内两次共享权重迭代，前 600 步单步训练，后 600 步四步 Pushforward，物理步之间 detach。Graph-Transformer 单步刚体高度 RMSE 最低（0.080 mm），Pure-MLP 在 180 步自由推进中最低（4.43 mm）。Global-Transformer 累计翻转 383 次。阻尼变分 Polish、多构型联合训练与大规模端到端训练仍待验证。[正式评测](../contact-ogc-nedo/outputs/mlp_vs_transformer_results.json) · [问题、失败轨迹与适用范围](KNOWN_ISSUES_AND_LIMITATIONS.md)

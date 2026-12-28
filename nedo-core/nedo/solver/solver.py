@@ -77,7 +77,12 @@ class Solver:
 
         self.inference_network()
         if self.config.dat:
-            self.dat = DAT(model, query_radius=self.config.query_radius, gamma=self.config.dat_gamma)
+            self.dat = DAT(
+                model,
+                query_radius=self.config.query_radius,
+                gamma=self.config.dat_gamma,
+                mode=self.config.dat_mode,
+            )
         else:
             self.dat = None
 

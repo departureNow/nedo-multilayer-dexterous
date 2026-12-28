@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from paths import WORK_ROOT
-OUT_ROOT = WORK_ROOT / "outputs" / "multi_garment_bench"
+OUT_ROOT = Path(os.environ.get("OUT_ROOT", str(WORK_ROOT / "outputs" / "multi_garment_bench")))
 from paths import ISAAC_PYTHON as ISAAC_PY
 
 SHOWCASE_ITEMS = [
@@ -114,7 +114,7 @@ def main():
         dr = ImageDraw.Draw(canvas, "RGBA")
         dr.text(
             (20, 9),
-            f"100% Pure NeDO + Real XHand 5-Finger Fast-GPU | 6-Category DexGarmentLab Zero-Tuning Generalization ({fi/30.0:.1f}s)",
+            f"100% Pure NeDO + Real XHand True-Newton Force Control (~4.4 N/finger) | 6-Category Regression ({fi/30.0:.1f}s)",
             fill=(248, 250, 252, 255), font=font_hdr,
         )
         for idx, ((gid, label, _), frs) in enumerate(zip(mp4_paths, all_frames)):
@@ -124,7 +124,9 @@ def main():
             canvas.paste(Image.fromarray(fr), (x0, y0))
             rec = bench_map.get(gid)
             if rec:
-                badge = f"{label} | {rec['sim_fps_30hz']:.1f} sim-fps | Area -{rec['area_reduce_pct']:.1f}% | Pen {rec['vis_pen_verts']}v"
+                pr = rec.get("pinch_fn_med_r_n", 0.0)
+                pl = rec.get("pinch_fn_med_l_n", 0.0)
+                badge = f"{label} | Pinch {pr:.1f}/{pl:.1f}N | Area -{rec['area_reduce_pct']:.1f}% | Pen {rec['vis_pen_verts']}v"
                 dr.rectangle([x0 + 6, y0 + 26, x0 + tile_w - 6, y0 + 48], fill=(15, 23, 42, 210))
                 dr.text((x0 + 12, y0 + 29), badge, fill=(74, 242, 161, 255), font=font_sub)
         writer.send(np.asarray(canvas, dtype=np.uint8))
@@ -136,7 +138,7 @@ def main():
     gdr = ImageDraw.Draw(gallery, "RGBA")
     gdr.text(
         (20, 12),
-        "Multi-Category Generalization Gallery (100% Pure NeDO Mode A Fast-GPU): Initial Laid-Out  |  Mid-Fold Pinch  |  Final Settled (0.00 N)",
+        "6-Category True-Newton Force Folding Gallery (Pure NeDO + XHand ~4.4 N/finger): Initial  |  Mid-Fold Pinch  |  Final Settled (0.00 N)",
         fill=(248, 250, 252, 255), font=font_hdr,
     )
     for row, ((gid, label, _), frs) in enumerate(zip(mp4_paths, all_frames)):
@@ -147,7 +149,13 @@ def main():
             im = Image.fromarray(frs[pi]).resize((gw, gh), Image.Resampling.LANCZOS)
             gallery.paste(im, (col * gw, 50 + row * gh))
         if rec:
-            tag = f"{label}  |  {rec['sim_fps_30hz']:.1f} sim-fps  |  Area -{rec['area_reduce_pct']:.1f}%  |  MaxY {rec['final_max_y_cm']:.1f}cm  |  Fn 0.00N  |  Pen {rec['vis_pen_verts']}v"
+            pr = rec.get("pinch_fn_med_r_n", 0.0)
+            pl = rec.get("pinch_fn_med_l_n", 0.0)
+            pk = max(rec.get("pinch_fn_peak_r_n", 0.0), rec.get("pinch_fn_peak_l_n", 0.0))
+            tag = (
+                f"{label}  |  Pinch {pr:.2f}/{pl:.2f}N (Peak {pk:.2f}N)  |  {rec['sim_fps_30hz']:.1f} sim-fps  |  "
+                f"Area -{rec['area_reduce_pct']:.1f}%  |  MaxY {rec['final_max_y_cm']:.1f}cm  |  RelFn {rec.get('rel_tail_max_fn_n', 0.0):.2f}N  |  Pen {rec['vis_pen_verts']}v/{rec['vis_pen_max_mm']:.2f}mm"
+            )
             gdr.rectangle([8, 50 + row * gh + gh - 28, gw * 3 - 8, 50 + row * gh + gh - 4], fill=(15, 23, 42, 215))
             gdr.text((16, 50 + row * gh + gh - 25), tag, fill=(74, 242, 161, 255), font=font_sub)
 

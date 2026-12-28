@@ -12,7 +12,8 @@ import sys
 import time
 from pathlib import Path
 
-from paths import WORK_ROOT, DEX_GARMENT_DIR as DEX_GARMENT, PYTHON_BIN
+from paths import DEX_GARMENT_DIR as DEX_GARMENT, PYTHON_BIN, WORK_ROOT
+
 OUT_ROOT = WORK_ROOT / "outputs" / "multi_garment_bench"
 
 BENCH_SUITE = [
@@ -94,9 +95,15 @@ def main():
     parser.add_argument("--only", type=str, default="", help="Comma-separated subset of ids to run")
     parser.add_argument("--export-all-usd", action="store_true", help="Export USD/NPZ for all garments")
     parser.add_argument("--no-usd", action="store_true", help="Skip USD export for all garments")
+    parser.add_argument("--fn-limit", type=float, default=20.0, help="True opposing pinch target per 5-finger hand in Newtons (~4.5N/finger)")
+    parser.add_argument("--k-body", type=float, default=900.0, help="Body contact stiffness (N/m)")
+    parser.add_argument("--body-radius", type=float, default=0.0045, help="Body contact radius (m)")
+    parser.add_argument("--mu-pinch", type=float, default=3.5, help="Active pinch friction coefficient")
+    parser.add_argument("--out-dir", type=str, default=str(OUT_ROOT), help="Output directory")
     args = parser.parse_args()
 
-    OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    out_root = Path(args.out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
     only_set = set(x.strip() for x in args.only.split(",") if x.strip()) if args.only else None
 
     results = []
@@ -105,7 +112,7 @@ def main():
         gid = item["id"]
         if only_set and gid not in only_set:
             continue
-        summary_json = OUT_ROOT / f"{gid}_summary.json"
+        summary_json = out_root / f"{gid}_summary.json"
         cmd = [
             PYTHON_BIN,
             str(WORK_ROOT / "run_gam_nedo_xhand_fold.py"),
@@ -113,15 +120,17 @@ def main():
             "--hz", "200",
             "--iters", "16",
             "--iters-low", "8",
-            "--refresh-every", "8",
-            "--no-body-ccd",
+            "--refresh-every", "4",
             "--five-finger",
-            "--fn-limit", "65.0",
+            "--fn-limit", str(args.fn_limit),
+            "--k-body", str(args.k_body),
+            "--body-radius", str(args.body_radius),
+            "--mu-pinch", str(args.mu_pinch),
             "--fast-gpu",
             "--gam-seed", "0",
             "--garment-usd", str(item["usd"]),
             "--tag", gid,
-            "--out-dir", str(OUT_ROOT),
+            "--out-dir", str(out_root),
             "--cloth-color", item["color"],
             "--summary-json", str(summary_json),
         ]
@@ -145,12 +154,12 @@ def main():
             results.append(rec)
 
     # Aggregate & print markdown table
-    out_all = OUT_ROOT / "benchmark_results.json"
+    out_all = out_root / "benchmark_results.json"
     out_all.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
 
     n_pass = sum(1 for r in results if r.get("passed"))
     print(f"\n==================== MULTI-GARMENT BENCHMARK COMPLETE ({n_pass}/{len(results)} PASS, {time.perf_counter()-t_all:.1f}s) ====================", flush=True)
-    header = f"{'ID':20s} | {'Type':8s} | {'Verts':5s} | {'sim-fps':7s} | {'AreaRed':7s} | {'MaxY':5s} | {'RelFn':5s} | {'Jit':5s} | {'Shat':4s} | {'VisPen':11s} | {'PASS'}"
+    header = f"{'ID':20s} | {'Type':8s} | {'Verts':5s} | {'sim-fps':7s} | {'AreaRed':7s} | {'MaxY':5s} | {'Pinch(R/L)':11s} | {'PeakFn':6s} | {'RelFn':5s} | {'Jit':5s} | {'VisPen':11s} | {'PASS'}"
     print(header, flush=True)
     print("-" * len(header), flush=True)
     for r in results:
@@ -158,11 +167,13 @@ def main():
             print(f"{r['id']:20s} | ERROR: {r['error'][:60]}", flush=True)
             continue
         vp = f"{r['vis_pen_verts']}v/{r['vis_pen_max_mm']:.2f}mm"
+        prl = f"{r.get('pinch_fn_med_r_n', 0.0):.2f}/{r.get('pinch_fn_med_l_n', 0.0):.2f}N"
+        pk = max(r.get("pinch_fn_peak_r_n", 0.0), r.get("pinch_fn_peak_l_n", 0.0))
         print(
             f"{r['id']:20s} | {r['fold_type']:8s} | {r['n_verts']:5d} | "
             f"{r['sim_fps_30hz']:7.1f} | {r['area_reduce_pct']:6.1f}% | "
-            f"{r['final_max_y_cm']:4.1f}c | {r.get('rel_tail_max_fn_n', 0.0):5.1f} | "
-            f"{r['jitter_mm']:5.3f} | {r['end_shatter']:4d} | {vp:11s} | {'PASS' if r['passed'] else 'FAIL'}",
+            f"{r['final_max_y_cm']:4.1f}c | {prl:11s} | {pk:5.2f}N | {r.get('rel_tail_max_fn_n', 0.0):5.2f} | "
+            f"{r['jitter_mm']:5.3f} | {vp:11s} | {'PASS' if r['passed'] else 'FAIL'}",
             flush=True,
         )
 

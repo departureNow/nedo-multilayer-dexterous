@@ -1,0 +1,44 @@
+[
+  {
+    "suite": "core_unit",
+    "passed": true,
+    "wall_s": 4.0,
+    "summary": "exact_audit rc=0 (1.2s), polydat_5tests rc=0 (2.8s)",
+    "rc": 0
+  },
+  {
+    "suite": "garments10",
+    "passed": true,
+    "wall_s": 180.1,
+    "summary": "10/10 garments PASS (strict dual-axis + VisPen<=5v + RelFn<1.0N)",
+    "rc": 0
+  },
+  {
+    "suite": "max_layers",
+    "passed": true,
+    "wall_s": 30.4,
+    "summary": "max_100%_held=12L (6/6 stacks, RelFn=0.00N)",
+    "rc": 0
+  },
+  {
+    "suite": "multi_obj",
+    "passed": true,
+    "wall_s": 21.8,
+    "summary": "5/5 objects PASS | Hover F_y/mg in [0.953, 1.017]",
+    "rc": 0
+  },
+  {
+    "suite": "sharp_geom",
+    "passed": true,
+    "wall_s": 27.2,
+    "summary": "cones: N1..N3 apex_poke=0.00mm (3/3) | edges: E3&E5 ridge_slice/edge_cut=0.00mm (2/2)",
+    "rc": 0
+  },
+  {
+    "suite": "fast_human_crumple",
+    "passed": true,
+    "wall_s": 374.9,
+    "summary": "PartA 6/6 BodyTri=0:True SprintSelf=0:True | PartB 0/0/0:True",
+    "rc": 0
+  }
+]

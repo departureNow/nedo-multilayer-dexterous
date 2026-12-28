@@ -19,3 +19,7 @@ outputs/
 .vscode/
 .idea/
 *.swp
+
+# Local training weights and benchmark runs
+*.pt
+runs/

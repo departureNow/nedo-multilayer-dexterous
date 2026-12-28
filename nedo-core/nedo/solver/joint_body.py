@@ -69,17 +69,24 @@ class JointBody:
         if max_step > 0.0 and self.config.max_substeps > 1:
             b0 = control.body_current
             b1 = control.body_next
+            dt = float(self.solver.model.config.dt)
             if self._frame_origin is not None:
                 idx = self.joint.comoving_anchor_indices
                 c0 = b0[idx].mean(dim=0)
                 c1 = b1[idx].mean(dim=0)
                 diff = (b1 - c1) - (b0 - c0)
+                c_vel = (c1 - c0) / max(dt, 1.0e-9)
+                rel_cloth_disp = float(((state.velocity - c_vel) * dt).norm(dim=-1).max().item()) if len(state.velocity) else 0.0
             else:
                 diff = b1 - b0
+                rel_cloth_disp = float((state.velocity * dt).norm(dim=-1).max().item()) if len(state.velocity) else 0.0
             if self.joint.has_unused_vertices:
                 diff = diff[self.joint.body_surface]
             local_disp = float(diff.norm(dim=-1).max().item()) if len(diff) else 0.0
-            n_sub = min(int(math.ceil(local_disp / max_step)), int(self.config.max_substeps))
+            # Trigger CFL substeps for BOTH fast local body motion AND violent relative braking impulses
+            # (e.g. -20g stop where body pose barely changes in comoving frame but cloth inertia surges).
+            eff_disp = max(local_disp, 0.8 * rel_cloth_disp)
+            n_sub = min(int(math.ceil(eff_disp / max_step)), int(self.config.max_substeps))
             if n_sub > 1:
                 return self._step_subdivided(state, control, n_sub, compute_energy=compute_energy)
         return self._step_single(state, control, compute_energy=compute_energy)
@@ -141,7 +148,15 @@ class JointBody:
         else:
             previous = None
 
-        state.candidate, self.positions = self.joint.project(state.positions, frame_body, init_target, frame_body)
+        # Bounded multi-refresh initial projection (mirrors Solver.prepare) so large inertial steps
+        # are not prematurely truncated at the single broad-phase safe ball radius.
+        cand = state.positions
+        b_cur = frame_body
+        for _ in range(8):
+            cand, b_cur = self.joint.project(cand, b_cur, init_target, b_cur)
+            if not self.joint.last_refreshed:
+                break
+        state.candidate, self.positions = cand, b_cur
         state.collision_snapshot = self.joint.cloth_snapshot
         state.iteration = 0
         if state.history is None:

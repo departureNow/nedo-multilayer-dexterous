@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Contact-OGC-NeDO | 神经刚柔布夹持求解器整体方案</title>
+<style>
+  :root {
+    --bg: #0b101b;
+    --surface: #121a2a;
+    --surface-2: #182236;
+    --border: #263550;
+    --text: #e6edf7;
+    --muted: #93a6c2;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --purple: #a78bfa;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    background: radial-gradient(circle at 15% 0%, #14223b 0%, var(--bg) 45%), var(--bg);
+    color: var(--text);
+    line-height: 1.65;
+    padding-bottom: 80px;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  code, pre {
+    font-family: "JetBrains Mono", "Fira Code", Consolas, monospace;
+  }
+
+  /* Nav */
+  nav {
+    position: sticky; top: 0; z-index: 50;
+    backdrop-filter: blur(12px);
+    background: rgba(11, 16, 27, 0.85);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-inner {
+    max-width: 1200px; margin: 0 auto; padding: 14px 24px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  .brand { font-weight: 800; font-size: 16px; letter-spacing: 0.4px; color: #fff; display: flex; align-items: center; gap: 10px; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--green)); box-shadow: 0 0 12px var(--accent); }
+  .nav-links { display: flex; gap: 20px; flex-wrap: wrap; font-size: 13.5px; }
+  .nav-links a { color: var(--muted); transition: color 0.15s; }
+  .nav-links a:hover { color: #fff; }
+
+  .container { max-width: 1200px; margin: 0 auto; padding: 0 24px; }
+
+  /* Hero */
+  .hero { padding: 56px 0 36px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+  .pill {
+    font-size: 12px; font-weight: 600; padding: 4px 12px; border-radius: 999px;
+    background: rgba(56, 189, 248, 0.12); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.3);
+  }
+  .pill.green { background: rgba(52, 211, 153, 0.12); color: var(--green); border-color: rgba(52, 211, 153, 0.3); }
+  .pill.purple { background: rgba(167, 139, 250, 0.12); color: var(--purple); border-color: rgba(167, 139, 250, 0.3); }
+  .pill.amber { background: rgba(251, 191, 36, 0.12); color: var(--amber); border-color: rgba(251, 191, 36, 0.3); }
+  h1 {
+    font-size: clamp(28px, 4vw, 42px); font-weight: 800; line-height: 1.2; margin-bottom: 16px;
+    background: linear-gradient(95deg, #ffffff 0%, #bae6fd 55%, #6ee7b7 100%);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .hero-sub { font-size: 16px; color: var(--muted); max-width: 900px; }
+
+  /* KPI Strip */
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px; margin-top: 28px;
+  }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px 18px;
+  }
+  .kpi-val { font-size: 22px; font-weight: 800; color: #fff; margin-bottom: 4px; }
+  .kpi-val span { color: var(--green); }
+  .kpi-lbl { font-size: 12.5px; color: var(--muted); }
+
+  /* Sections */
+  section { margin-top: 48px; }
+  .sec-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 18px; }
+  .sec-num { font-size: 13px; font-weight: 800; color: var(--accent); letter-spacing: 1px; text-transform: uppercase; }
+  h2 { font-size: 24px; font-weight: 750; color: #fff; }
+  .sec-desc { color: var(--muted); font-size: 14.5px; margin-bottom: 20px; max-width: 920px; }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 22px;
+  }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+
+  .card h3 { font-size: 16.5px; color: #fff; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }
+  .card p, .card li { font-size: 14px; color: #c7d4e8; }
+  .card ul { padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 6px; font-weight: 700; }
+  .b-red { background: rgba(251, 113, 133, 0.16); color: var(--rose); }
+  .b-green { background: rgba(52, 211, 153, 0.16); color: var(--green); }
+  .b-blue { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+  .b-amber { background: rgba(251, 191, 36, 0.16); color: var(--amber); }
+
+  /* Interactive Architecture Explorer */
+  .arch-wrap {
+    display: grid; grid-template-columns: 1.25fr 1fr; gap: 20px; align-items: start;
+  }
+  @media (max-width: 920px) { .arch-wrap { grid-template-columns: 1fr; } }
+  .arch-svg-box {
+    background: #0d1422; border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px; overflow-x: auto;
+  }
+  .arch-node { cursor: pointer; transition: filter 0.15s, opacity 0.15s; }
+  .arch-node:hover { filter: brightness(1.18); }
+  .arch-node.active rect { stroke: #38bdf8; stroke-width: 2.5; }
+  .arch-detail {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 22px; min-height: 440px;
+  }
+  .arch-detail h3 { font-size: 18px; color: var(--accent); margin-bottom: 10px; }
+  .formula {
+    background: #0b111e; border: 1px solid #22324d; border-radius: 10px;
+    padding: 12px 14px; margin: 12px 0; font-family: "JetBrains Mono", Consolas, monospace;
+    font-size: 12.8px; color: #bae6fd; overflow-x: auto; line-height: 1.6;
+  }
+  .tag-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .tag { font-size: 12px; padding: 3px 9px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border); color: #cbd5e1; }
+
+  /* Interactive OGC Simulator */
+  .ogc-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 20px; align-items: center; }
+  @media (max-width: 900px) { .ogc-grid { grid-template-columns: 1fr; } }
+  canvas {
+    width: 100%; height: auto; display: block;
+    background: #0b111e; border: 1px solid var(--border); border-radius: 12px;
+  }
+  .ctrl { margin-bottom: 14px; }
+  .ctrl label { display: flex; justify-content: space-between; font-size: 13.5px; color: #cbd5e1; margin-bottom: 6px; }
+  .ctrl input[type=range] { width: 100%; accent-color: var(--accent); }
+  .ogc-readout {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px;
+  }
+  .ro-box {
+    background: #0d1422; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+  }
+  .ro-k { font-size: 11.5px; color: var(--muted); }
+  .ro-v { font-size: 15px; font-weight: 700; margin-top: 2px; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { padding: 11px 13px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { background: var(--surface-2); color: #fff; font-weight: 700; white-space: nowrap; }
+  td { color: #cbd5e1; }
+  tr:hover td { background: rgba(56, 189, 248, 0.04); }
+
+  /* Roadmap & Prompt */
+  .step-item {
+    display: flex; gap: 16px; padding: 16px; background: var(--surface);
+    border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 12px;
+  }
+  .step-idx {
+    flex: 0 0 36px; height: 36px; border-radius: 10px;
+    background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.35);
+    color: var(--accent); font-weight: 800; display: flex; align-items: center; justify-content: center;
+  }
+  .prompt-box {
+    position: relative; background: #0a101c; border: 1px solid #2b4266; border-radius: var(--radius);
+    padding: 18px 20px; font-size: 13.2px; color: #dbeafe; white-space: pre-wrap; line-height: 1.65;
+  }
+  .copy-btn {
+    position: absolute; top: 12px; right: 12px;
+    background: var(--accent); color: #06131f; border: none; border-radius: 8px;
+    padding: 7px 14px; font-weight: 700; font-size: 12.5px; cursor: pointer;
+    transition: transform 0.12s, background 0.15s;
+  }
+  .copy-btn:hover { background: #7dd3fc; transform: translateY(-1px); }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="nav-inner">
+    <div class="brand"><span class="brand-dot"></span> Contact-OGC-NeDO 研究与工程方案</div>
+    <div class="nav-links">
+      <a href="#why">架构诊断</a>
+      <a href="#arch">网络结构</a>
+      <a href="#ogc-demo">正交 OGC 演示</a>
+      <a href="#bench">三构型与消融</a>
+      <a href="#roadmap">实施路线与新对话指令</a>
+    </div>
+  </div>
+</nav>
+
+<div class="container">
+  <!-- HERO -->
+  <header class="hero">
+    <div class="pills">
+      <span class="pill">固定构型 · 纯神经物理探索</span>
+      <span class="pill green">中小质量比 ≤ 100:1</span>
+      <span class="pill purple">无 CCD · 正交解耦 OGC</span>
+      <span class="pill amber">无障碍 C² 平滑变分势</span>
+    </div>
+    <h1>Contact-OGC-NeDO：<br/>接触感知神经刚柔布夹持求解器整体方案</h1>
+    <p class="hero-sub">
+      面向「重刚体 + 轻量软体 + 超轻薄布料」三种典型夹持构型（侧夹、上刚下软、下刚上软），以<strong>显式双向 PT + EE 接触图消息传递</strong>消除局部块下降的夹心锁定，以<strong>可微正交解耦 OGC 信赖域</strong>替代全局 CCD 消除冻结死锁，以<strong>无奇点 C² 偏移接触势 + 摊销对偶残差</strong>替代 Log-Barrier 实现稳定自监督训练与毫秒级零穿模推理。
+    </p>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-val"><span>≤ 100 : 1</span></div>
+        <div class="kpi-lbl">目标质量比甜点区（如 5 kg 刚体 / 0.5 kg 软体 / 0.05 kg 布料）</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val"><span>0</span> 穿模 / <span>0</span> 冻结</div>
+        <div class="kpi-lbl">双向 PT+EE 原语 + 正交解耦 OGC 局部法向截断</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val"><span>~200K</span> 参数 / <span>~1 ms</span></div>
+        <div class="kpi-lbl">4–6 层异构双通道 MPNN，RTX 4090 单步毫秒级前向</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-val"><span>100%</span> 自监督</div>
+        <div class="kpi-lbl">无障碍 C² 物理变分能量 + 4–8 步 Curriculum Rollout</div>
+      </div>
+    </div>
+  </header>
+
+  <!-- SECTION 1: WHY -->
+  <section id="why">
+    <div class="sec-head"><span class="sec-num">01 / Diagnosis</span><h2>第一性原理诊断：为何必须「接触入网 + OGC + 无障碍势」？</h2></div>
+    <p class="sec-desc">前期实测暴露了纯局部块下降（AVBD/VBD）在薄布夹持中的本质短板，同时也明确了纯神经 + 全局 CCD + Log-Barrier 的训练/推理陷阱。本方案精准取三者之长、避三者之短：</p>
+
+    <div class="grid-3">
+      <div class="card">
+        <h3><span class="badge b-red">痛点 1</span> 局部块下降的夹心锁定</h3>
+        <p>AVBD/VBD 逐点冻结邻居，载荷在「刚体–布料–软体–地面」四层间慢传播，且事后纠偏机制必须先产生穿透才能长出对偶力，零厚度布料一旦越界即不可逆穿模。</p>
+      </div>
+      <div class="card">
+        <h3><span class="badge b-amber">痛点 2</span> 全局 CCD 冻结 &amp; Barrier 奇点</h3>
+        <p>若在纯神经求解器上硬接传统 IPC：训练期 $\ln(d/\hat{d})$ 在 $d\le 0$ 处直接 NaN 爆炸；推理期 1 个点轻微越界就会让全局 CCD 把全部 1,000 个点一起冻死。</p>
+      </div>
+      <div class="card">
+        <h3><span class="badge b-green">破局点</span> Contact-OGC-NeDO 三位一体</h3>
+        <ul>
+          <li><strong>接触边入网</strong>：4 层消息传递一步穿透四层夹心；</li>
+          <li><strong>正交 OGC</strong>：逐点法向光滑截断，零冻结、零穿模；</li>
+          <li><strong>无障碍势</strong>：C² 光滑有界，天然适配神经网络自监督训练。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 2: INTERACTIVE ARCHITECTURE -->
+  <section id="arch">
+    <div class="sec-head"><span class="sec-num">02 / Architecture</span><h2>Contact-OGC-NeDO 网络结构（点击任意模块查看张量与公式）</h2></div>
+    <p class="sec-desc">采用异构多物理图神经网络（Rigid 6-DOF 超级节点 + Softbody 3-DOF 顶点 + Cloth 3-DOF 顶点），将局部对角预条件物理梯度与完整双向 PT/EE 接触边显式编码进网络。</p>
+
+    <div class="arch-wrap">
+      <div class="arch-svg-box">
+        <svg viewBox="0 0 640 530" width="100%" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+            </marker>
+          </defs>
+
+          <!-- Arrows -->
+          <line x1="320" y1="78" x2="320" y2="108" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+          <line x1="320" y1="176" x2="320" y2="206" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+          <line x1="320" y1="286" x2="320" y2="316" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+          <line x1="320" y1="384" x2="320" y2="414" stroke="#38bdf8" stroke-width="2" marker-end="url(#arr)"/>
+          <!-- Feedback loop λ_{t-1} -->
+          <path d="M 555 350 L 608 350 L 608 48 L 560 48" fill="none" stroke="#a78bfa" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arr)"/>
+          <text x="614" y="210" fill="#a78bfa" font-size="11" font-weight="700" transform="rotate(90 614 210)">λ_{t-1} 历史记忆</text>
+
+          <!-- Node 1 -->
+          <g class="arch-node active" data-id="m1" onclick="selectMod('m1')">
+            <rect x="70" y="14" width="485" height="64" rx="12" fill="#15233a" stroke="#38bdf8" stroke-width="1.6"/>
+            <text x="90" y="39" fill="#38bdf8" font-size="13" font-weight="800">1. 物理先验与全原语接触图构建（无学习参数）</text>
+            <text x="90" y="61" fill="#cbd5e1" font-size="12">双向 PT (Cloth↔Soft) + EE/Edge-OBB + 局部对角预条件牛顿步 g̃_i</text>
+          </g>
+
+          <!-- Node 2 -->
+          <g class="arch-node" data-id="m2" onclick="selectMod('m2')">
+            <rect x="70" y="112" width="485" height="64" rx="12" fill="#15233a" stroke="#334155" stroke-width="1.5"/>
+            <text x="90" y="137" fill="#6ee7b7" font-size="13" font-weight="800">2. 异构多物理输入编码器（Node / Edge MLP → ℝ^D, D=64~96）</text>
+            <text x="90" y="159" fill="#cbd5e1" font-size="12">刚体(6D) / 软体(3D) / 布料(3D) 节点编码 + 本构边 &amp; 动态接触边编码</text>
+          </g>
+
+          <!-- Node 3 -->
+          <g class="arch-node" data-id="m3" onclick="selectMod('m3')">
+            <rect x="70" y="210" width="485" height="76" rx="12" fill="#192842" stroke="#334155" stroke-width="1.5"/>
+            <text x="90" y="235" fill="#fbbf24" font-size="13" font-weight="800">3. 双通道接触感知消息传递主干（L = 4~6 层 MPNN）</text>
+            <text x="90" y="256" fill="#cbd5e1" font-size="12">通道 A：内部弹性边（Neo-Hookean / 织物膜弯）</text>
+            <text x="90" y="274" fill="#cbd5e1" font-size="12">通道 B：接触注意力门控边 α_ab · φ_con（一步贯穿刚-布-软-地）</text>
+          </g>
+
+          <!-- Node 4 -->
+          <g class="arch-node" data-id="m4" onclick="selectMod('m4')">
+            <rect x="70" y="320" width="485" height="64" rx="12" fill="#15233a" stroke="#334155" stroke-width="1.5"/>
+            <text x="90" y="345" fill="#a78bfa" font-size="13" font-weight="800">4. 双头解码器（Displacement Residual + Amortized Dual）</text>
+            <text x="90" y="367" fill="#cbd5e1" font-size="12">主头：Δx_raw / (Δp, Δθ)_raw  |  辅头：库仑锥投影接触对偶力 λ_net</text>
+          </g>
+
+          <!-- Node 5 -->
+          <g class="arch-node" data-id="m5" onclick="selectMod('m5')">
+            <rect x="70" y="418" width="485" height="96" rx="12" fill="#102a2a" stroke="#34d399" stroke-width="1.6"/>
+            <text x="90" y="443" fill="#34d399" font-size="13" font-weight="800">5. 可微正交解耦 OGC 投影层 + 无障碍 C² 变分物理 Loss</text>
+            <text x="90" y="465" fill="#d1fae5" font-size="12">法向内推：Δx_n^safe = -r_n · tanh(-Δx_n / r_n)（严禁单步穿模）</text>
+            <text x="90" y="484" fill="#d1fae5" font-size="12">切向滑移：Δx_t 完全放行（严禁各向同性锁死）</text>
+            <text x="90" y="503" fill="#93c5fd" font-size="11.5">Loss = E_inert + E_FEM + E_cloth + ½k_c·max(0, d̂-d)² + E_friction</text>
+          </g>
+        </svg>
+      </div>
+
+      <div class="arch-detail" id="arch-detail"></div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: INTERACTIVE OGC DEMO -->
+  <section id="ogc-demo">
+    <div class="sec-head"><span class="sec-num">03 / Core Innovation</span><h2>交互演示：正交解耦 OGC 投影 vs 各向同性 OGC vs 全局 CCD</h2></div>
+    <p class="sec-desc">拖动下方滑块模拟布料顶点被夹在刚体与软体之间（法向安全间隙 <code>r_n</code> 很小，同时网络输出带切向滑移与轻微法向过冲的位移），直观对比三种防穿模机制的行为差异：</p>
+
+    <div class="card ogc-grid">
+      <div>
+        <canvas id="ogcCanvas" width="560" height="340"></canvas>
+      </div>
+      <div>
+        <div class="ctrl">
+          <label><span>法向 OGC 安全半径 r_n (mm)</span><strong id="v-rn">1.5 mm</strong></label>
+          <input type="range" id="s-rn" min="0.4" max="4.0" step="0.1" value="1.5" />
+        </div>
+        <div class="ctrl">
+          <label><span>网络预测法向位移 Δx_n (负值=朝刚体内部)</span><strong id="v-dn">-3.2 mm</strong></label>
+          <input type="range" id="s-dn" min="-6.0" max="4.0" step="0.1" value="-3.2" />
+        </div>
+        <div class="ctrl">
+          <label><span>网络预测切向滑移 Δx_t (沿表面滑动)</span><strong id="v-dt">4.5 mm</strong></label>
+          <input type="range" id="s-dt" min="-6.0" max="6.0" step="0.1" value="4.5" />
+        </div>
+
+        <div class="ogc-readout">
+          <div class="ro-box">
+            <div class="ro-k">正交解耦 OGC（本方案）</div>
+            <div class="ro-v" id="ro-ortho" style="color:var(--green)">—</div>
+          </div>
+          <div class="ro-box">
+            <div class="ro-k">传统各向同性 OGC（球形截断）</div>
+            <div class="ro-v" id="ro-iso" style="color:var(--amber)">—</div>
+          </div>
+          <div class="ro-box">
+            <div class="ro-k">全局 CCD 步长截断 α_CCD</div>
+            <div class="ro-v" id="ro-ccd" style="color:var(--rose)">—</div>
+          </div>
+          <div class="ro-box">
+            <div class="ro-k">是否穿入障碍物内部</div>
+            <div class="ro-v" id="ro-safe" style="color:var(--accent)">严格零穿模</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 4: BENCHMARKS & ABLATIONS -->
+  <section id="bench">
+    <div class="sec-head"><span class="sec-num">04 / Evaluation Plan</span><h2>三构型基准设定（≤ 100:1）与论文消融矩阵</h2></div>
+    <div class="grid-2">
+      <div class="card">
+        <h3>三大固定夹持基准构型（100:1 甜点区）</h3>
+        <div class="table-wrap" style="margin-top:10px">
+          <table>
+            <thead><tr><th>构型</th><th>质量配置 (刚/软/布)</th><th>动态测试脚本</th></tr></thead>
+            <tbody>
+              <tr>
+                <td><strong>1. 刚软侧夹布料</strong></td>
+                <td>5.0 / 0.5 / 0.05 kg<br/><small>(100:1)</small></td>
+                <td>合拢压紧 → 释放顶夹 → 提拉 +36 cm → 往复晃动 → 悬停静止</td>
+              </tr>
+              <tr>
+                <td><strong>2. 上刚下软中布</strong></td>
+                <td>5.0 / 0.5 / 0.05 kg<br/><small>(100:1)</small></td>
+                <td>重刚块压实软硅胶垫（E=15~45 kPa）+ 侧拉抗滑测试 → 静止</td>
+              </tr>
+              <tr>
+                <td><strong>3. 下刚上软中布</strong></td>
+                <td>5.0 / 0.5 / 0.05 kg<br/><small>(100:1)</small></td>
+                <td>底层钢砧坐地 + 顶软硅胶强力下压鼓肚 + 侧拉剪切 → 回弹静止</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>论文级 5 组消融实验 + 严格真几何审计</h3>
+        <div class="table-wrap" style="margin-top:10px">
+          <table>
+            <thead><tr><th>对比/消融组</th><th>验证目的</th></tr></thead>
+            <tbody>
+              <tr><td><strong>Ours (Contact-OGC-NeDO)</strong></td><td>完整方案：双向 PT+EE + 正交 OGC + 无障碍势 + 摊销 λ</td></tr>
+              <tr><td>w/o 双向 PT+EE（单向点面）</td><td>证明单向接触必然导致软体顶穿与钢棱切布</td></tr>
+              <tr><td>w/o 正交解耦（各向同性 OGC）</td><td>证明球形 OGC 会严重锁死切向滑移与侧拉响应</td></tr>
+              <tr><td>w/o OGC（纯无障碍势网络）</td><td>证明缺乏可微局部信赖域时，自回归必发穿模</td></tr>
+              <tr><td>vs AVBD-Full / VBD / XPBD</td><td>同场景对比真几何穿透、四面体反转、单帧耗时（ms）</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p style="margin-top:12px; font-size:12.8px; color:var(--muted);">
+          <strong>零假绿真几何审计指标：</strong>所有实验均强制检测「ClothVert/Edge → OBB 深度」「SoftVert → ClothTri 顶穿深度」「ClothEdgeMid → SoftTet 深度」「四面体 min det(F) &amp; 反转数」「布料最大应变」「单帧推理 ms」。
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: ROADMAP & HANDOVER PROMPT -->
+  <section id="roadmap">
+    <div class="sec-head"><span class="sec-num">05 / Roadmap</span><h2>分阶段工程路线图 &amp; 新对话一键启动指令</h2></div>
+
+    <div class="step-item">
+      <div class="step-idx">P1</div>
+      <div>
+        <strong style="color:#fff;">阶段 1：PyTorch 可微物理与双向 PT+EE + 正交 OGC 内核（Day 1–2）</strong>
+        <p style="font-size:13.5px; color:var(--muted); margin-top:4px;">搭建统一的刚体(6-DOF)+四面体(Stable Neo-Hookean)+布料(膜/弯)可微能量引擎，实现双向 PT+EE 动态接触图构建、正交解耦 OGC 投影层与真几何审计器，并在无网络纯优化下验证零穿模与梯度正确性。</p>
+      </div>
+    </div>
+    <div class="step-item">
+      <div class="step-idx">P2</div>
+      <div>
+        <strong style="color:#fff;">阶段 2：Contact-OGC-NeDO 网络实现与自监督 Curriculum 训练（Day 3–4）</strong>
+        <p style="font-size:13.5px; color:var(--muted); margin-top:4px;">实现 4–6 层双通道异构 MPNN（预条件物理输入 + 接触注意力门控 + 位移/对偶双头），在固定构型 `10:1 ~ 100:1` 上执行 1-step → 4-step → 8-step 自监督变分 Rollout 训练。</p>
+      </div>
+    </div>
+    <div class="step-item">
+      <div class="step-idx">P3</div>
+      <div>
+        <strong style="color:#fff;">阶段 3：三构型全套评测、消融对比与 1080p PBR 视频交付（Day 5）</strong>
+        <p style="font-size:13.5px; color:var(--muted); margin-top:4px;">导出 `.uclm` 轨迹复用现有 RTX 4090 CUDA PBR 路径追踪器，产出「Contact-OGC-NeDO vs AVBD vs VBD vs 消融组」三构型高清视频、10 帧时序零穿模核验拼图与定量图表。</p>
+      </div>
+    </div>
+
+    <div style="margin-top:24px;">
+      <h3 style="font-size:16px; color:#fff; margin-bottom:10px;">📋 新对话一键启动指令（点击右上角复制，开启新会话直接粘贴）</h3>
+      <div class="prompt-box" id="handover-prompt"><button class="copy-btn" onclick="copyPrompt()">复制指令</button>请先阅读 docs/evolution_notes.md 的 Contact-OGC-NeDO Stage XIV 小节和方案网页 contact_ogc_nedo_proposal.html，承接「Contact-OGC-NeDO」神经刚柔布夹持求解器研发任务。
+
+本阶段目标（阶段 1 + 阶段 2 MVP 原型）：
+1. 在 contact-ogc-nedo/ 新建独立模块，基于 PyTorch（RTX 4090 CUDA）实现：
+   - 统一可微物理变分能量（6-DOF 刚体 + Stable Neo-Hookean 四面体软体 + 织物膜/弯 + 无障碍 C² 偏移接触势 + 光滑库仑摩擦）；
+   - 完整双向 PT（ClothVert↔SoftTri + SoftVert↔ClothTri）与 EE/Edge-OBB（ClothEdge↔RigidOBB）动态接触图构建；
+   - 可微正交解耦 OGC 投影层（仅法向内推 r_n·tanh 截断，切向放行）；
+   - 4 层双通道 Contact-OGC-NeDO 异构图网络（局部对角预条件物理输入 + 接触注意力门控）。
+2. 先在固定构型「上刚下软中布料」（5 kg 刚体 / 0.5 kg 软体 / 0.05 kg 布料，100:1 质量比）上完成自监督变分训练与 5 秒 Rollout 评测，并输出真几何审计（零穿模、零四面体反转、单帧推理 ms）及 PBR 渲染验证。</div>
+    </div>
+  </section>
+</div>
+
+<script>
+const MODS = {
+  m1: {
+    title: "1. 物理先验与全原语接触图构建",
+    desc: "每帧在进入神经网络前，先通过解析几何构建无盲区动态接触图，并计算各节点的局部对角预条件物理梯度，让网络天然对齐物理尺度。",
+    formula:
+`# 局部对角预条件牛顿步（量纲统一为“米”，消除 100:1 质量比梯度差）
+g_tilde_i = -(H_ii^diag)^(-1) * ∇_{x_i} E_total(q_t)
+
+# 全原语动态接触图（零单向盲区）
+E_PT = {ClothVert ↔ SoftTri} ∪ {SoftVert ↔ ClothTri} ∪ {Vert ↔ Rigid/Floor}
+E_EE = {ClothEdge ↔ RigidOBB (Kay-Kajiya Slab)} ∪ {ClothEdgeMid ↔ SoftTri}`,
+    tags: ["平移不变性", "消除 90° 钢棱切布", "消除软体角顶穿", "局部安全半径 r_n 计算"]
+  },
+  m2: {
+    title: "2. 异构多物理输入编码器",
+    desc: "分别用轻量 2 层 MLP + LayerNorm 将三类节点和两类边映射到统一隐藏维度 D ∈ {64, 96}。",
+    formula:
+`h_part^(0)  = MLP_part([Δx_inert(3), g_tilde(3), log m, log H_diag, r_n, type(3)])
+h_rigid^(0) = MLP_rig ([Δp_inert(3), Δθ_inert(3), g_tilde_6d(6), log M, log I, servo_err(3)])
+e_int^(0)   = MLP_int ([x_j - x_i(3), ||Δx||, L_0, strain, log k_ij])
+e_con^(0)   = MLP_con ([d, d̂ - d, n(3), w_bary, v_n, v_t(3), μ, log(m_a/m_b), r_w(3), λ_{t-1}(3)])`,
+    tags: ["D = 64 或 96", "对数质量比编码", "上帧对偶力记忆 λ_{t-1}", "接触法向与力臂显式输入"]
+  },
+  m3: {
+    title: "3. 双通道接触感知消息传递主干 (L = 4~6 层)",
+    desc: "将内部弹性应力波与跨物体接触力传递分通道处理，并用门控注意力自动聚焦强承压夹持边。4 层消息传递即可一步打通「刚体 ↔ 布料 ↔ 软体 ↔ 地面」四层夹心链。",
+    formula:
+`# 通道 A（本构弹性边）
+m_{i←j}^int = φ_int(h_i, h_j, e_ij^int)
+
+# 通道 B（动态接触边 + 注意力门控）
+α_ab        = sigmoid(ψ(h_a, h_b, e_ab^con))
+m_{a←b}^con = α_ab * φ_con(h_a, h_b, e_ab^con)
+
+# 残差更新（LayerNorm + SiLU）
+h_i^(l+1)   = h_i^(l) + MLP_upd(h_i^(l), Σ m_i^int, Σ m_i^con)`,
+    tags: ["~200K 参数", "消除夹心锁定", "4090 前向 ~1 ms", "跨物体全局耦合"]
+  },
+  m4: {
+    title: "4. 双头解码器 (Displacement + Amortized Dual)",
+    desc: "主输出头预测广义位移残差（叠加在局部牛顿步基底上）；辅助输出头在接触边上直接预测摊销对偶力 λ_net 并投影到库仑摩擦锥内。",
+    formula:
+`Δx_i^raw       = g_tilde_i + MLP_dec_part(h_i^(L))        ∈ ℝ^3
+(Δp, Δθ)_r^raw = g_tilde_r + MLP_dec_rigid(h_r^(L))       ∈ ℝ^6
+λ_ab^net       = Proj_Coulomb(MLP_dual(e_ab^(L)), μ_ab)   ∈ ℝ^3`,
+    tags: ["残差预测易收敛", "摊销对偶力防稳态渗入", "库仑锥显式投影"]
+  },
+  m5: {
+    title: "5. 可微正交解耦 OGC 投影层 + 无障碍 C² Loss",
+    desc: "无学习参数的硬物理结构层：将位移按接触聚合外法向正交分解，仅对朝向障碍物内部的法向分量做 r_n·tanh 截断，切向与远离方向 100% 放行；训练采用无奇点 C² 偏移势。",
+    formula:
+`Δx_n = dot(Δx_raw, n_hat),    Δx_t = Δx_raw - Δx_n * n_hat
+Δx_n^safe = Δx_n                            if Δx_n >= 0
+          = -r_n * tanh(-Δx_n / r_n)        if Δx_n < 0
+Δx_out    = Δx_n^safe * n_hat + Δx_t
+
+L = E_inert + E_NeoHookean + E_cloth + Σ ½ k_c max(0, d̂ - d)² + E_friction`,
+    tags: ["处处光滑可微", "零 NaN 梯度", "绝不全局冻死", "不锁死切向滑移"]
+  }
+};
+
+function selectMod(id) {
+  document.querySelectorAll('.arch-node').forEach(el => {
+    const active = el.dataset.id === id;
+    el.classList.toggle('active', active);
+    const rect = el.querySelector('rect');
+    if (rect) {
+      rect.setAttribute('stroke', active ? '#38bdf8' : (el.dataset.id === 'm5' ? '#34d399' : '#334155'));
+      rect.setAttribute('stroke-width', active ? '2.5' : '1.5');
+    }
+  });
+  const m = MODS[id];
+  document.getElementById('arch-detail').innerHTML = `
+    <h3>${m.title}</h3>
+    <p style="color:#cbd5e1; font-size:14px; margin-bottom:10px;">${m.desc}</p>
+    <div class="formula">${m.formula}</div>
+    <div class="tag-list">${m.tags.map(t => `<span class="tag">${t}</span>`).join('')}</div>
+  `;
+}
+selectMod('m1');
+
+// Interactive OGC Canvas Demo
+const cvs = document.getElementById('ogcCanvas');
+const ctx = cvs.getContext('2d');
+const sRn = document.getElementById('s-rn');
+const sDn = document.getElementById('s-dn');
+const sDt = document.getElementById('s-dt');
+
+function drawOGC() {
+  const rn = parseFloat(sRn.value);
+  const dn = parseFloat(sDn.value);
+  const dt = parseFloat(sDt.value);
+  document.getElementById('v-rn').textContent = rn.toFixed(1) + ' mm';
+  document.getElementById('v-dn').textContent = (dn >= 0 ? '+' : '') + dn.toFixed(1) + ' mm';
+  document.getElementById('v-dt').textContent = (dt >= 0 ? '+' : '') + dt.toFixed(1) + ' mm';
+
+  // 1. Orthogonal Decoupled OGC
+  const orthoN = dn >= 0 ? dn : -rn * Math.tanh(-dn / rn);
+  const orthoT = dt;
+
+  // 2. Isotropic OGC
+  const normRaw = Math.hypot(dn, dt);
+  let isoN = dn, isoT = dt;
+  if (normRaw > 1e-6) {
+    const s = rn * Math.tanh(normRaw / rn) / normRaw;
+    isoN = dn * s; isoT = dt * s;
+  }
+
+  // 3. Global CCD alpha (wall is at -rn)
+  let alphaCCD = 1.0;
+  if (dn < -rn) alphaCCD = Math.max(0.01, (rn * 0.8) / (-dn));
+  const ccdN = dn * alphaCCD, ccdT = dt * alphaCCD;
+
+  document.getElementById('ro-ortho').textContent = `Δn=${orthoN.toFixed(2)}, Δt=${orthoT.toFixed(2)} mm`;
+  document.getElementById('ro-iso').textContent = `Δn=${isoN.toFixed(2)}, Δt=${isoT.toFixed(2)} mm (切向被锁)`;
+  document.getElementById('ro-ccd').textContent = `α=${alphaCCD.toFixed(2)} (Δt=${ccdT.toFixed(2)} mm)`;
+  document.getElementById('ro-safe').textContent = dn < -rn ? "原输出穿模 → 已被 OGC 拦截" : "安全区内无截断";
+  document.getElementById('ro-safe').style.color = dn < -rn ? "#34d399" : "#38bdf8";
+
+  // Draw diagram
+  const W = cvs.width, H = cvs.height;
+  ctx.clearRect(0, 0, W, H);
+  const scale = 34; // px per mm
+  const ox = W * 0.5, oy = H * 0.56;
+  const wallY = oy + rn * scale; // obstacle boundary below by rn
+
+  // Obstacle region
+  ctx.fillStyle = "rgba(251, 113, 133, 0.14)";
+  ctx.fillRect(0, wallY, W, H - wallY);
+  ctx.strokeStyle = "#fb7185";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, wallY); ctx.lineTo(W, wallY); ctx.stroke();
+  ctx.fillStyle = "#fda4af"; ctx.font = "bold 12px sans-serif";
+  ctx.fillText("障碍物安全红线 (d = d_min，严禁跨越)", 14, wallY + 18);
+
+  // Isotropic OGC circle
+  ctx.strokeStyle = "rgba(251, 191, 36, 0.55)";
+  ctx.setLineDash([5, 4]); ctx.lineWidth = 1.6;
+  ctx.beginPath(); ctx.arc(ox, oy, rn * scale, 0, Math.PI * 2); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Axes
+  ctx.strokeStyle = "#263550"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, oy); ctx.lineTo(W, oy); ctx.moveTo(ox, 0); ctx.lineTo(ox, H); ctx.stroke();
+
+  function arrow(dx, dy, color, label, offY = -8) {
+    const tx = ox + dx * scale, ty = oy - dy * scale;
+    ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 2.6;
+    ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(tx, ty); ctx.stroke();
+    ctx.beginPath(); ctx.arc(tx, ty, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.font = "bold 12px sans-serif";
+    ctx.fillText(label, tx + 7, ty + offY);
+  }
+
+  // Raw network output
+  arrow(dt, dn, "#64748b", "原始网络输出 Δx_raw", 4);
+  // Global CCD
+  arrow(ccdT, ccdN, "#fb7185", "全局 CCD", 14);
+  // Isotropic OGC
+  arrow(isoT, isoN, "#fbbf24", "各向同性 OGC", -10);
+  // Orthogonal OGC (Ours)
+  arrow(orthoT, orthoN, "#34d399", "正交解耦 OGC (本方案)", -6);
+
+  // Origin point
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath(); ctx.arc(ox, oy, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#93a6c2"; ctx.font = "12px sans-serif";
+  ctx.fillText("布料顶点 x_i", ox - 36, oy - 12);
+}
+
+[sRn, sDn, sDt].forEach(el => el.addEventListener('input', drawOGC));
+drawOGC();
+
+function copyPrompt() {
+  const el = document.getElementById('handover-prompt');
+  const txt = el.innerText.replace(/^复制指令\s*/, '').trim();
+  navigator.clipboard.writeText(txt).then(() => {
+    const btn = el.querySelector('.copy-btn');
+    btn.textContent = "已复制 ✓";
+    setTimeout(() => btn.textContent = "复制指令", 1800);
+  });
+}
+</script>
+</body>
+</html>

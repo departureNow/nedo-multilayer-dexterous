@@ -39,10 +39,11 @@ class Model:
 class ModelBuilder:
     """Precompute cloth rest geometry, topology, and collision filters for reusable Model builds."""
 
-    def __init__(self, rest, faces, *, pinned=None, stitches=None):
+    def __init__(self, rest, faces, *, pinned=None, stitches=None, rest_triangles=None):
         self.rest = rest
         self.faces = faces
         self.pinned = pinned
+        self.rest_triangles = rest_triangles
         has_stitches = stitches is not None and stitches[0].numel() > 0
         self._stitches = tuple(t.detach().clone() for t in stitches) if has_stitches else None
         self._geometry = None
@@ -74,7 +75,10 @@ class ModelBuilder:
     def _build_geometry(self):
         rest = self.rest.detach().clone()
         faces = self.faces.to(device=rest.device, dtype=torch.long).clone()
-        triangles = rest[faces]
+        if self.rest_triangles is not None:
+            triangles = self.rest_triangles.to(device=rest.device, dtype=rest.dtype).detach().clone()
+        else:
+            triangles = rest[faces]
         first = triangles[:, 1] - triangles[:, 0]
         second = triangles[:, 2] - triangles[:, 0]
         cross = torch.cross(first, second, dim=-1)
@@ -90,13 +94,45 @@ class ModelBuilder:
         for corner in range(3):
             vertex_area.index_add_(0, faces[:, corner], area / 3)
 
-        edges, face_pairs, shared_edges = mesh_topology(faces)
+        edges, face_pairs, shared_edges = mesh_topology(faces, allow_nonmanifold=self.rest_triangles is not None)
         hinge_faces = faces[face_pairs]
         opposite = hinge_faces[
             (hinge_faces != shared_edges[:, None, :1]) & (hinge_faces != shared_edges[:, None, 1:])
         ].reshape(-1, 2)
         bending_indices = torch.cat((opposite, shared_edges), dim=-1)
-        hinge_length = (rest[shared_edges[:, 1]] - rest[shared_edges[:, 0]]).norm(dim=-1)
+
+        if self.rest_triangles is not None:
+            # Compute exact 2D-pattern rest edge lengths by averaging incident triangle corner-edge lengths.
+            edge_len_sum = {}
+            edge_len_cnt = {}
+            f_cpu = faces.detach().cpu().numpy()
+            t_cpu = triangles.detach().cpu().numpy()
+            for fi in range(len(f_cpu)):
+                a, b, c = int(f_cpu[fi, 0]), int(f_cpu[fi, 1]), int(f_cpu[fi, 2])
+                pa, pb, pc = t_cpu[fi, 0], t_cpu[fi, 1], t_cpu[fi, 2]
+                for (u, v), length in (
+                    ((a, b), float(((pb - pa) ** 2).sum() ** 0.5)),
+                    ((b, c), float(((pc - pb) ** 2).sum() ** 0.5)),
+                    ((c, a), float(((pa - pc) ** 2).sum() ** 0.5)),
+                ):
+                    key = (u, v) if u < v else (v, u)
+                    edge_len_sum[key] = edge_len_sum.get(key, 0.0) + length
+                    edge_len_cnt[key] = edge_len_cnt.get(key, 0) + 1
+            e_cpu = edges.detach().cpu().numpy()
+            rest_edge_length = torch.tensor(
+                [edge_len_sum[(int(u), int(v))] / edge_len_cnt[(int(u), int(v))] for u, v in e_cpu],
+                device=rest.device,
+                dtype=rest.dtype,
+            )
+            se_cpu = shared_edges.detach().cpu().numpy()
+            hinge_length = torch.tensor(
+                [edge_len_sum[(int(u), int(v))] / edge_len_cnt[(int(u), int(v))] for u, v in se_cpu],
+                device=rest.device,
+                dtype=rest.dtype,
+            )
+        else:
+            hinge_length = (rest[shared_edges[:, 1]] - rest[shared_edges[:, 0]]).norm(dim=-1)
+            rest_edge_length = (rest[edges[:, 1]] - rest[edges[:, 0]]).norm(dim=-1)
 
         if self.pinned is None:
             pinned = torch.zeros(len(rest), dtype=torch.bool, device=rest.device)
@@ -110,7 +146,7 @@ class ModelBuilder:
             "bending_indices": bending_indices,
             "dm_inverse": torch.linalg.inv(dm),
             "face_area": area,
-            "rest_edge_length": (rest[edges[:, 1]] - rest[edges[:, 0]]).norm(dim=-1),
+            "rest_edge_length": rest_edge_length,
             "pinned": pinned,
         }
         return geometry, vertex_area, hinge_length

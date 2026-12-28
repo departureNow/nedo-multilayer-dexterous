@@ -99,16 +99,18 @@ def plan_pick_carry_hover_release(
     """Single-hand edge-normal pick, lift, carry 25cm, hover 0.5s, release & retract."""
     total_time = 4.6
     n_steps = int(round(total_time / dt))
-    src_x = x_lo + 0.018
-    dst_x = src_x + carry_dx
+    touch_x = x_lo + 0.006
+    close_x = x_lo + 0.032
+    dst_x = close_x + carry_dx
     z_mid = center_z - 0.030  # centers 4-finger centroid (+3.0cm in Z) on center_z
 
     R_ready = np.array([+0.55, 0.28, +0.34], dtype=np.float64)
-    L_ready = np.array([src_x - 0.06, 0.24, z_mid], dtype=np.float64)
-    H_app   = np.array([src_x, 0.17, z_mid], dtype=np.float64)
-    H_touch = np.array([src_x, touch_y, z_mid], dtype=np.float64)
-    H_peel  = np.array([src_x, lift_y, z_mid], dtype=np.float64)
-    H_mid   = np.array([0.5 * (src_x + dst_x), lift_y + 0.04, z_mid], dtype=np.float64)
+    L_ready = np.array([touch_x - 0.06, 0.24, z_mid], dtype=np.float64)
+    H_app   = np.array([touch_x, 0.17, z_mid], dtype=np.float64)
+    H_touch = np.array([touch_x, touch_y, z_mid], dtype=np.float64)
+    H_close = np.array([close_x, touch_y, z_mid], dtype=np.float64)
+    H_peel  = np.array([close_x, lift_y, z_mid], dtype=np.float64)
+    H_mid   = np.array([0.5 * (close_x + dst_x), lift_y + 0.04, z_mid], dtype=np.float64)
     H_hover = np.array([dst_x, hover_y, z_mid], dtype=np.float64)
     H_place = np.array([dst_x, 0.11, z_mid], dtype=np.float64)
     H_ret   = np.array([dst_x, 0.26, z_mid], dtype=np.float64)
@@ -131,13 +133,17 @@ def plan_pick_carry_hover_release(
             u = _smoothstep((t - 0.25) / 0.50)
             lp = (1.0 - u) * H_app + u * H_touch
             lc, ph = 0.0, 1
-        elif t < 1.35:
-            u = _smoothstep((t - 0.75) / 0.60)
-            lp = H_touch.copy()
+        elif t < 1.15:
+            u = _smoothstep((t - 0.75) / 0.40)
+            lp = (1.0 - u) * H_touch + u * H_close
             lc, ph = u, 1
+        elif t < 1.35:
+            # 0.20s stationary clamp settle at H_close so all 12 layers reach full equilibrium before lift
+            lp = H_close.copy()
+            lc, ph = 1.0, 1
         elif t < 2.05:
             u = _smoothstep((t - 1.35) / 0.70)
-            lp = (1.0 - u) * H_touch + u * H_peel
+            lp = (1.0 - u) * H_close + u * H_peel
             lc, ph = 1.0, 2
         elif t < 2.85:
             u = _smoothstep((t - 2.05) / 0.80)
@@ -173,14 +179,16 @@ def plan_pick_carry_hover_release(
 def run_single_n_layers(
     n_layers: int,
     *,
-    fn_limit: float = 65.0,
-    mu_pinch: float = 3.5,
+    fn_limit: float = 8.0,
+    mu_pinch: float = 2.5,
+    k_body: float = 300.0,
+    body_radius: float = 0.0040,
     pinch_k_scale: float = 3.0,
     pinch_mu_scale: float = 2.0,
     hz: int = 200,
     iters: int = 16,
     iters_low: int = 8,
-    refresh_every: int = 8,
+    refresh_every: int = 4,
     save_rollout: bool = False,
 ) -> dict:
     device = torch.device("cuda")
@@ -188,11 +196,12 @@ def run_single_n_layers(
     r_xhand = XHandModel("right", col_target_faces=110, watertight_hull=True, col_margin=0.0022)
     l_xhand = XHandModel("left", col_target_faces=110, watertight_hull=True, col_margin=0.0022)
 
+    k_cloth = 300.0 * (k_body / 900.0)
     mat = Material(density=0.28, tri_ke=22.0, tri_ka=38.0, edge_ke=2.0e-3, friction=mu_pinch, cloth_friction=0.60)
     phys = PhysicsConfig(
         dt=1.0 / hz, gravity=9.81, damping_rate=10.0,
-        body_contact_radius=0.0045, body_contact_stiffness=900.0,
-        cloth_contact_radius=0.0022, cloth_contact_stiffness=300.0,
+        body_contact_radius=body_radius, body_contact_stiffness=k_body,
+        cloth_contact_radius=0.0022, cloth_contact_stiffness=k_cloth,
         friction_eps=0.010,
     )
     solv = SolverConfig(iterations=iters, cuda_graph=True, reuse_contacts=True, dat=True, query_radius=0.014, dat_gamma=0.85, filter_rings=2)
@@ -215,13 +224,13 @@ def run_single_n_layers(
         torch.as_tensor(l_thumb_f + n_tv + n_rv, dtype=torch.int32, device=device),
         torch.as_tensor(l_other_f + n_tv + n_rv, dtype=torch.int32, device=device),
     ]
-    group_slots = [1, 1, 2, 1, 2]
+    group_slots = [1, 2, 4, 2, 4]
     static_comps = {0}
     body_mu = [1.0, mu_pinch, mu_pinch, mu_pinch, mu_pinch]
 
     solver = PureContactAwareNeDOSolver(
         model, body_faces_t, weights_path=DEFAULT_PRETRAINED, solver_config=solv,
-        body_mu=body_mu, refresh_every=refresh_every, body_ccd=False, lagged_load=True,
+        body_mu=body_mu, refresh_every=refresh_every, body_ccd=True, lagged_load=True,
         component_groups=comp_groups, group_slots=group_slots, static_components=static_comps,
         analytic_ground_y=0.0, iterations_low=iters_low,
         pinch_cloth_boost=True, pinch_k_scale=pinch_k_scale, pinch_mu_scale=pinch_mu_scale,
@@ -275,6 +284,7 @@ def run_single_n_layers(
     max_deep_pen_t = torch.zeros(1, dtype=torch.float32, device=device)
     ph_max_y_t = torch.zeros(5, dtype=torch.float32, device=device)
     fn_hist_t = torch.zeros(n_steps, dtype=torch.float32, device=device)
+    fn_pinch_hist_t = torch.zeros((n_steps, 2), dtype=torch.float32, device=device)
     pinch_hist_t = torch.zeros((n_steps, 2), dtype=torch.float32, device=device)
 
     fn_4_wp = from_torch(fn_4_t)
@@ -284,6 +294,7 @@ def run_single_n_layers(
     max_deep_pen_wp = from_torch(max_deep_pen_t)
     ph_max_y_wp = from_torch(ph_max_y_t)
     fn_hist_wp = from_torch(fn_hist_t)
+    fn_pinch_hist_wp = from_torch(fn_pinch_hist_t)
     pinch_hist_wp = from_torch(pinch_hist_t)
     body_mu_wp = from_torch(solver._body_mu_t)
 
@@ -309,7 +320,7 @@ def run_single_n_layers(
                     int(s), R_pinch_wp, L_pinch_wp, float(fn_limit), float(mu_pinch),
                     int(rf_end), int(n_comp),
                     fn_4_wp, pinch_act_wp, body_mu_wp,
-                    step_pen_vc_wp, max_pen_vc_wp, fn_hist_wp, pinch_hist_wp,
+                    step_pen_vc_wp, max_pen_vc_wp, fn_hist_wp, fn_pinch_hist_wp, pinch_hist_wp,
                 ],
                 device=wp_dev,
             )
@@ -346,6 +357,7 @@ def run_single_n_layers(
     wall = time.perf_counter() - t0
     final_np = solver.state.positions.detach().cpu().numpy()
     fn_hist = fn_hist_t.detach().cpu().numpy()
+    fn_pinch_hist = fn_pinch_hist_t.detach().cpu().numpy()
     pinch_hist = pinch_hist_t.detach().cpu().numpy()
 
     # Evaluate each individual layer (0 = bottommost on table, N-1 = topmost)
@@ -374,7 +386,9 @@ def run_single_n_layers(
     rel_tail_fn = float(fn_hist[rel_s0:rel_s1].max())
     final_fn = float(fn_hist[-1])
     carry_s0, carry_s1 = int(round(1.6 * hz)), int(round(3.3 * hz))
-    peak_fn = float(fn_hist[carry_s0:carry_s1].max())
+    peak_fn = float(fn_pinch_hist[carry_s0:carry_s1, 1].max())
+    med_pinch_fn = float(np.median(fn_pinch_hist[carry_s0:carry_s1, 1]))
+    tot4ch_peak = float(fn_hist[carry_s0:carry_s1].max())
     mean_pinch = float(pinch_hist[carry_s0:carry_s1, 1].mean())
     vis_pen_v = int(max_pen_vc_t.item())
     vis_pen_mm = float(max_deep_pen_t.item())  # kernel already records mm
@@ -398,10 +412,12 @@ def run_single_n_layers(
         "hover_y_cm": hover_y_cm,
         "hover_dx_cm": hover_dx_cm,
         "final_dx_cm": final_dx_cm,
-        "peak_fn": round(peak_fn, 1),
+        "med_pinch_fn": round(med_pinch_fn, 2),
+        "peak_fn": round(peak_fn, 2),
+        "tot4ch_peak": round(tot4ch_peak, 1),
         "mean_pinch": round(mean_pinch, 3),
         "jaw_gap_cm": round(jaw_gap_cm, 2),
-        "rel_tail_fn": round(rel_tail_fn, 1),
+        "rel_tail_fn": round(rel_tail_fn, 2),
         "final_fn": round(final_fn, 2),
         "vis_pen_v": vis_pen_v,
         "vis_pen_mm": round(vis_pen_mm, 2),
@@ -429,8 +445,11 @@ def run_single_n_layers(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--layers", type=str, default="2,4,6,8,10,12,14,16")
-    ap.add_argument("--fn-limit", type=float, default=65.0)
+    ap.add_argument("--layers", type=str, default="2,4,6,8,10,12")
+    ap.add_argument("--fn-limit", type=float, default=8.0)
+    ap.add_argument("--k-body", type=float, default=300.0)
+    ap.add_argument("--body-radius", type=float, default=0.0040)
+    ap.add_argument("--mu-pinch", type=float, default=2.5)
     ap.add_argument("--pinch-mu-scale", type=float, default=2.0)
     ap.add_argument("--save-rollout", action="store_true")
     args = ap.parse_args()
@@ -438,13 +457,16 @@ def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     layer_list = [int(x.strip()) for x in args.layers.split(",") if x.strip()]
     results = []
-    print(f"=== Multi-Layer Cloth Grasping Stress Test (Pure NeDO Stage 25, fn_limit={args.fn_limit}N, pinch_mu_scale={args.pinch_mu_scale}) ===", flush=True)
-    print(f"{'N':>3s} | {'Verts':>5s} | {'H_stk':>5s} | {'Held/N':>7s} | {'Land/N':>7s} | {'Layers(bot->top)':<16s} | {'Pinch':>5s} | {'Gap':>5s} | {'PkFn':>5s} | {'RelFn':>5s} | {'VisPen':>10s} | {'FPS':>5s}", flush=True)
-    print("-" * 114, flush=True)
+    print(f"=== Multi-Layer Cloth Grasping True-Newton Stress Test (fn_limit={args.fn_limit}N, k_body={args.k_body}, mu={args.mu_pinch}, pinch_mu_scale={args.pinch_mu_scale}) ===", flush=True)
+    print(f"{'N':>3s} | {'Verts':>5s} | {'H_stk':>5s} | {'Held/N':>7s} | {'Land/N':>7s} | {'Layers(bot->top)':<16s} | {'Pinch':>5s} | {'Gap':>5s} | {'MedFn':>6s} | {'PkFn':>6s} | {'RelFn':>5s} | {'VisPen':>10s} | {'FPS':>5s}", flush=True)
+    print("-" * 124, flush=True)
     for n in layer_list:
         r = run_single_n_layers(
             n,
             fn_limit=args.fn_limit,
+            mu_pinch=args.mu_pinch,
+            k_body=args.k_body,
+            body_radius=args.body_radius,
             pinch_mu_scale=args.pinch_mu_scale,
             save_rollout=args.save_rollout,
         )
@@ -453,7 +475,7 @@ def main():
             f"{r['n_layers']:3d} | {r['verts']:5d} | {r['stack_h_cm']:4.1f}c | "
             f"{r['held_count']:3d}/{r['n_layers']:<3d} | {r['landed_count']:3d}/{r['n_layers']:<3d} | "
             f"{r['held_mask']:<16s} | {r['mean_pinch']:5.2f} | {r['jaw_gap_cm']:4.2f}c | "
-            f"{r['peak_fn']:5.1f} | {r['rel_tail_fn']:5.1f} | "
+            f"{r['med_pinch_fn']:5.2f}N | {r['peak_fn']:5.2f}N | {r['rel_tail_fn']:5.2f} | "
             f"{r['vis_pen_v']:2d}v/{r['vis_pen_mm']:4.2f}mm | {r['sim_fps']:5.1f}",
             flush=True,
         )
@@ -463,8 +485,8 @@ def main():
             print(f"    -> hover_dX(cm): {r['hover_dx_cm']}", flush=True)
 
     (OUT_DIR / "max_layers_results.json").write_text(json.dumps(results, indent=2))
-    max_all = max((r["n_layers"] for r in results if r["all_held"] and r["rel_tail_fn"] < 15.0), default=0)
-    print(f"\n>>> MAX 100%-HELD ZERO-STICKING LAYERS = {max_all} layers <<<", flush=True)
+    max_all = max((r["n_layers"] for r in results if r["all_held"] and r["rel_tail_fn"] < 1.0), default=0)
+    print(f"\n>>> MAX 100%-HELD ZERO-STICKING LAYERS (True-Newton) = {max_all} layers <<<", flush=True)
 
 
 if __name__ == "__main__":

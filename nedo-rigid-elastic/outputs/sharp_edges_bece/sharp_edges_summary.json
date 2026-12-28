@@ -1,0 +1,122 @@
+[
+  {
+    "name": "E1_1way_CVBF",
+    "reverse_body_vt": false,
+    "reverse_body_ee": false,
+    "damping_rate": 10.0,
+    "y0_m": 0.34,
+    "step_fps": 181.1,
+    "nan": false,
+    "peak_vert_pen_mm": 0.0,
+    "peak_edge_cut_mm": 2.705,
+    "peak_cut_edges": 14,
+    "peak_ridge_slice_mm": 7.592,
+    "final_ridge_slice_mm": 7.592,
+    "final_sliced_obstacles": 3,
+    "final_per_obstacle_mm": [
+      7.59,
+      0.0,
+      0.0,
+      3.16,
+      6.75
+    ],
+    "peak_stretch_ratio": 1.082,
+    "settle_jitter_rms_mm": 0.0087
+  },
+  {
+    "name": "E2_2way_BVCF_only",
+    "reverse_body_vt": true,
+    "reverse_body_ee": false,
+    "damping_rate": 10.0,
+    "y0_m": 0.34,
+    "step_fps": 200.0,
+    "nan": false,
+    "peak_vert_pen_mm": 0.0,
+    "peak_edge_cut_mm": 0.561,
+    "peak_cut_edges": 2,
+    "peak_ridge_slice_mm": 1.422,
+    "final_ridge_slice_mm": 0.0,
+    "final_sliced_obstacles": 0,
+    "final_per_obstacle_mm": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "peak_stretch_ratio": 1.097,
+    "settle_jitter_rms_mm": 0.0093
+  },
+  {
+    "name": "E3_3way_FULL_200hz",
+    "reverse_body_vt": true,
+    "reverse_body_ee": true,
+    "damping_rate": 10.0,
+    "y0_m": 0.34,
+    "step_fps": 191.5,
+    "nan": false,
+    "peak_vert_pen_mm": 0.0,
+    "peak_edge_cut_mm": 0.0,
+    "peak_cut_edges": 0,
+    "peak_ridge_slice_mm": 0.0,
+    "final_ridge_slice_mm": 0.0,
+    "final_sliced_obstacles": 0,
+    "final_per_obstacle_mm": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "peak_stretch_ratio": 1.092,
+    "settle_jitter_rms_mm": 0.0079
+  },
+  {
+    "name": "E4_2way_lowdamp_fast",
+    "reverse_body_vt": true,
+    "reverse_body_ee": false,
+    "damping_rate": 0.5,
+    "y0_m": 0.62,
+    "step_fps": 197.7,
+    "nan": false,
+    "peak_vert_pen_mm": 0.0,
+    "peak_edge_cut_mm": 1.776,
+    "peak_cut_edges": 12,
+    "peak_ridge_slice_mm": 5.283,
+    "final_ridge_slice_mm": 1.269,
+    "final_sliced_obstacles": 1,
+    "final_per_obstacle_mm": [
+      1.27,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "peak_stretch_ratio": 1.358,
+    "settle_jitter_rms_mm": 0.091
+  },
+  {
+    "name": "E5_3way_lowdamp_fast",
+    "reverse_body_vt": true,
+    "reverse_body_ee": true,
+    "damping_rate": 0.5,
+    "y0_m": 0.62,
+    "step_fps": 178.0,
+    "nan": false,
+    "peak_vert_pen_mm": 0.0,
+    "peak_edge_cut_mm": 0.0,
+    "peak_cut_edges": 0,
+    "peak_ridge_slice_mm": 0.0,
+    "final_ridge_slice_mm": 0.0,
+    "final_sliced_obstacles": 0,
+    "final_per_obstacle_mm": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "peak_stretch_ratio": 1.149,
+    "settle_jitter_rms_mm": 0.0815
+  }
+]

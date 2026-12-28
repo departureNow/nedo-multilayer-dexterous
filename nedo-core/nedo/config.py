@@ -57,6 +57,7 @@ class SolverConfig:
     cuda_graph: bool = True
     reuse_contacts: bool = False
     dat: bool = False
+    dat_mode: str = "iso_dat"
     query_radius: float = 0.02
     dat_gamma: float = 0.85
     initialization: str = "adaptive"
@@ -71,6 +72,8 @@ class SolverConfig:
     def __post_init__(self):
         if self.initialization not in ("inertial", "adaptive", "gravity"):
             raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
+        if self.dat_mode not in ("iso_dat", "iso_ogc", "aniso_polydat"):
+            raise ValueError(f"Unknown dat_mode: {self.dat_mode!r}")
         if self.grid_row_reserve is not None:
             object.__setattr__(self, "grid_row_reserve", tuple(self.grid_row_reserve))
         if self.graph_pair_reserve is not None:

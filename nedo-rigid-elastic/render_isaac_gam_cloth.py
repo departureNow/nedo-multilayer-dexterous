@@ -135,6 +135,7 @@ def main():
     data = np.load(ROLLOUT_NPZ)
     phases = data["phase"]
     fns = data["fn"]
+    fn_pinch = data["fn_pinch"] if "fn_pinch" in data else None
     fps_arr = data["fps"]
     mean_fps = float(data["mean_fps"])
     total_sec = float(data["total_time"])
@@ -146,6 +147,15 @@ def main():
     usd_ctx = omni.usd.get_context()
     usd_ctx.open_stage(str(USDA_PATH))
     stage = usd_ctx.get_stage()
+    stage.SetEndTimeCode(float(n_frames + 10))
+    for prim in stage.Traverse():
+        if prim.IsA(UsdGeom.Mesh):
+            pa = UsdGeom.Mesh(prim).GetPointsAttr()
+            ts = pa.GetTimeSamples()
+            if ts and len(ts) > 1:
+                lp = pa.Get(ts[-1])
+                pa.Set(lp, float(n_frames))
+                pa.Set(lp, float(n_frames + 1))
     garment_prim = stage.GetPrimAtPath("/World/Garment")
     if garment_prim.IsValid():
         UsdGeom.Mesh(garment_prim).CreateDoubleSidedAttr().Set(True)
@@ -277,9 +287,10 @@ def main():
     pip_ann.attach([rp_pip])
 
     timeline = omni.timeline.get_timeline_interface()
+    timeline.set_looping(False)
     timeline.set_time_codes_per_second(fps)
     timeline.set_start_time(0.0)
-    timeline.set_end_time(total_sec + 1.0)
+    timeline.set_end_time((n_frames + 10) / fps)
     timeline.pause()
 
     # Warmup PathTracing + DLSS shaders
@@ -339,7 +350,7 @@ def main():
         t_s = fi / fps
         ph = int(phases[fi])
         fn_now = float(fns[fi])
-        is_grasping = (ph in (1, 2, 3)) and (fn_now > 2.0)
+        is_grasping = (ph in (1, 2, 3)) and (fn_now > 0.4)
 
         # PiP frame border + title bar
         border_col = (56, 220, 150, 245) if is_grasping else (100, 116, 139, 220)
@@ -351,7 +362,11 @@ def main():
         dr.text((16, 10), f"100% Pure NeDO + Real XHand + GAM Keypoints | {PH_LABELS[ph]} ({t_s:.1f}s / {total_sec:.1f}s)", fill=(248, 250, 252, 255), font=fonts["hdr"])
         dr.rounded_rectangle([940, 50, 1266, 114], radius=6, fill=(15, 23, 42, 215), outline=(56, 189, 148, 220), width=2)
         dr.text((954, 57), f"NeDO Solver: {float(fps_arr[fi]):5.1f} FPS (Mean {mean_fps:.1f})", fill=(74, 242, 161, 255), font=fonts["hud"])
-        dr.text((954, 82), f"XHand Pinch Fn: {fn_now:5.1f} N | 0 Pinned", fill=(226, 232, 240, 255), font=fonts["hud"])
+        if fn_pinch is not None:
+            fn_txt = f"XHand Pinch: R={float(fn_pinch[fi,0]):4.1f}N L={float(fn_pinch[fi,1]):4.1f}N"
+        else:
+            fn_txt = f"XHand Pinch Fn: {fn_now:5.1f} N | 0 Pinned"
+        dr.text((954, 82), fn_txt, fill=(226, 232, 240, 255), font=fonts["hud"])
         dr.text((16, 772), f"100% Pure NeDO (Unilateral Release Law, 0 XPBD, 0 Pinned) | DexGarmentLab GAM + {GARMENT_LABEL} | Isaac Sim RTX + DLSS + Grasp PiP", fill=(148, 163, 184, 255), font=fonts["foot"])
 
         writer.send(np.asarray(canvas, dtype=np.uint8))

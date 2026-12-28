@@ -1,3 +1,61 @@
+diff --git a/infer.py b/infer.py
+index 75c61ed..b3864a4 100644
+--- a/infer.py
++++ b/infer.py
+@@ -11,7 +11,7 @@ import yaml
+ 
+ from examples.scenes import generated_scene
+ from nedo.collision.joint import JointBodyConfig
+-from nedo.collision.topology import morton_mesh_permutation
++from nedo.collision.topology import morton_mesh_permutation, weld_stitched_cloth
+ from nedo.config import TetMaterial, inference_weights, load_checkpoint, load_config, resolve_device
+ from nedo.energy import StitchEnergy
+ from nedo.model import ModelBuilder, TetModelBuilder
+@@ -22,6 +22,35 @@ from nedo.solver.solver import Solver
+ from nedo.state import Control, State
+ 
+ 
++def weld_scene_stitches(scene: Scene):
++    """Topologically weld zero-rest-length cloth stitches into a single conforming mesh."""
++    if scene.tets is not None or not scene.stitch_indices.numel():
++        return None
++    w = weld_stitched_cloth(
++        scene.rest,
++        scene.positions,
++        scene.velocity,
++        scene.faces,
++        scene.stitch_indices,
++        scene.stitch_ratios,
++        attachment_ids=scene.attachment_ids,
++        pin_mask=scene.pin_mask,
++        components=scene.components,
++    )
++    scene.rest = w["rest"]
++    scene.positions = w["positions"]
++    scene.velocity = w["velocity"]
++    scene.faces = w["faces"]
++    scene.rest_triangles = w["rest_triangles"]
++    if w["pin_mask"] is not None:
++        scene.pin_mask = w["pin_mask"]
++    scene.components = w["components"]
++    scene.attachment_ids = w["attachment_ids"]
++    scene.stitch_indices = w["stitch_indices"]
++    scene.stitch_ratios = w["stitch_ratios"]
++    return w
++
++
+ def reorder_scene(scene: Scene):
+     """Morton-order vertices and elements for better GPU cache locality."""
+     # Preserve original vertex ordering for pinned scenes so pins_at() indices stay aligned.
+@@ -45,6 +74,8 @@ def reorder_scene(scene: Scene):
+             scene.skin_tets = inv_perm[scene.skin_tets].contiguous()
+     else:
+         scene.faces = inv_perm[scene.faces][elem_order].contiguous()
++        if getattr(scene, "rest_triangles", None) is not None:
++            scene.rest_triangles = scene.rest_triangles[elem_order].contiguous()
+     if scene.stitch_indices.numel():
+         scene.stitch_indices = inv_perm[scene.stitch_indices].contiguous()
+     if scene.attachment_ids.numel():
 diff --git a/nedo/collision/body.py b/nedo/collision/body.py
 index d961441..bd56d0b 100644
 --- a/nedo/collision/body.py
@@ -876,18 +934,22 @@ index d961441..bd56d0b 100644
 +                device=dev,
 +            )
 diff --git a/nedo/collision/dat.py b/nedo/collision/dat.py
-index 3ce03c7..97b4abc 100644
+index 3ce03c7..1605736 100644
 --- a/nedo/collision/dat.py
 +++ b/nedo/collision/dat.py
-@@ -18,6 +18,7 @@ wp.set_module_options({"enable_backward": False})
+@@ -17,6 +17,11 @@ wp.set_module_options({"enable_backward": False})
+ # Conservative slack for division_plane's 5% minimum ratio (1 / (1 - 0.05) ~= 1 / 0.94).
  _MARGIN_SCALE = wp.constant(1.0 / 0.94)
  
- 
++DAT_MODES = ("iso_dat", "iso_ogc", "aniso_polydat")
++_POLY_BINS = wp.constant(24)
++_POLY_TOTAL_SLOTS = wp.constant(48)
++_POLY_MAX_ROUNDS = 6
 +
+ 
  @dataclass(frozen=True)
  class Projection:
-     positions: torch.Tensor
-@@ -48,6 +49,17 @@ def _clip_vertex(vertex: int, pos: wp.vec3, delta: wp.vec3, normal: wp.vec3, pla
+@@ -48,6 +53,17 @@ def _clip_vertex(vertex: int, pos: wp.vec3, delta: wp.vec3, normal: wp.vec3, pla
          wp.atomic_min(fractions, vertex, t)
  
  
@@ -905,7 +967,7 @@ index 3ce03c7..97b4abc 100644
  @wp.kernel(module="unique", module_options={"enable_backward": False})
  def _build_prim_bounds(
      origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
-@@ -182,6 +194,500 @@ def _init_projection(proposed: wp.array[wp.vec3], origin: wp.array[wp.vec3],
+@@ -182,14 +198,1355 @@ def _init_projection(proposed: wp.array[wp.vec3], origin: wp.array[wp.vec3],
              refresh[1] = 0
  
  
@@ -1402,11 +1464,872 @@ index 3ce03c7..97b4abc 100644
 +        wp.atomic_max(refresh, 1, 1)
 +
 +
++@wp.func
++def _ogc_clip_vertex(vertex: int, pos: wp.vec3, normal: wp.vec3, plane: wp.vec3,
++                     gamma: float, eps: float, min_safe_dist: wp.array[float]):
++    s0 = wp.dot(normal, pos - plane) - eps
++    safe_r = gamma * wp.max(s0, 0.0)
++    wp.atomic_min(min_safe_dist, vertex, safe_r)
++
++
++@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
++def _init_ogc(
++    proposed: wp.array[wp.vec3], origin: wp.array[wp.vec3],
++    displacement: wp.array[wp.vec3], vert_bounds: wp.array2d[wp.vec3],
++    fractions: wp.array[float], min_safe_dist: wp.array[float],
++    refresh: wp.array[wp.int32],
++):
++    i = wp.tid()
++    p = origin[i]
++    d = proposed[i] - p
++    displacement[i] = d
++    blo, bhi = _expand_box(p, p, wp.length(d))
++    vert_bounds[i, 0] = blo
++    vert_bounds[i, 1] = bhi
++    fractions[i] = 1.0
++    min_safe_dist[i] = 1.0e30
++    if i == 0:
++        refresh[0] = 0
++        if refresh.shape[0] > 1:
++            refresh[1] = 0
++
++
++@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
++def _vt_ogc(
++    origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
++    vert_bounds: wp.array2d[wp.vec3], face_bounds: wp.array2d[wp.vec3],
++    faces: wp.array2d[wp.int32], vertex_ids: wp.array[wp.int32], face_ids: wp.array[wp.int32],
++    pair_counts: wp.array[int], stride: int, gamma: float,
++    min_safe_dist: wp.array[float],
++):
++    count = vertex_ids.shape[0]
++    if pair_counts.shape[0] > 0:
++        count = int(pair_counts[0])
++    for pair in range(wp.tid(), count, stride):
++        v = int(vertex_ids[pair])
++        f = int(face_ids[pair])
++        if _aabbs_separated(vert_bounds[v, 0], vert_bounds[v, 1], face_bounds[f, 0], face_bounds[f, 1]):
++            continue
++        t0, t1, t2 = faces[f, 0], faces[f, 1], faces[f, 2]
++        dv, dt0, dt1, dt2 = displacement[v], displacement[t0], displacement[t1], displacement[t2]
++        if (wp.length_sq(dv) == 0.0 and wp.length_sq(dt0) == 0.0
++                and wp.length_sq(dt1) == 0.0 and wp.length_sq(dt2) == 0.0):
++            continue
++        pv, p0, p1, p2 = origin[v], origin[t0], origin[t1], origin[t2]
++        valid, normal, plane, eps = vt_division_plane(pv, dv, p0, dt0, p1, dt1, p2, dt2)
++        if valid:
++            _ogc_clip_vertex(v, pv, normal, plane, gamma, eps, min_safe_dist)
++            _ogc_clip_vertex(t0, p0, -normal, plane, gamma, eps, min_safe_dist)
++            _ogc_clip_vertex(t1, p1, -normal, plane, gamma, eps, min_safe_dist)
++            _ogc_clip_vertex(t2, p2, -normal, plane, gamma, eps, min_safe_dist)
++
++
++@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
++def _ee_ogc(
++    origin: wp.array[wp.vec3], displacement: wp.array[wp.vec3],
++    edge_bounds: wp.array2d[wp.vec3],
++    edges: wp.array2d[wp.int32], edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
++    pair_counts: wp.array[int], stride: int, gamma: float,
++    min_safe_dist: wp.array[float],
++):
++    count = edge_a.shape[0]
++    if pair_counts.shape[0] > 0:
++        count = int(pair_counts[1])
++    for pair in range(wp.tid(), count, stride):
++        ea = int(edge_a[pair])
++        eb = int(edge_b[pair])
++        if _aabbs_separated(edge_bounds[ea, 0], edge_bounds[ea, 1], edge_bounds[eb, 0], edge_bounds[eb, 1]):
++            continue
++        a0, a1 = edges[ea, 0], edges[ea, 1]
++        b0, b1 = edges[eb, 0], edges[eb, 1]
++        da0, da1, db0, db1 = displacement[a0], displacement[a1], displacement[b0], displacement[b1]
++        if (wp.length_sq(da0) == 0.0 and wp.length_sq(da1) == 0.0
++                and wp.length_sq(db0) == 0.0 and wp.length_sq(db1) == 0.0):
++            continue
++        pa0, pa1, pb0, pb1 = origin[a0], origin[a1], origin[b0], origin[b1]
++        valid, normal, plane, eps = ee_division_plane(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
++        if valid:
++            _ogc_clip_vertex(a0, pa0, normal, plane, gamma, eps, min_safe_dist)
++            _ogc_clip_vertex(a1, pa1, normal, plane, gamma, eps, min_safe_dist)
++            _ogc_clip_vertex(b0, pb0, -normal, plane, gamma, eps, min_safe_dist)
++            _ogc_clip_vertex(b1, pb1, -normal, plane, gamma, eps, min_safe_dist)
++
++
++@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
++def _finalize_ogc_fractions(
++    displacement: wp.array[wp.vec3],
++    min_safe_dist: wp.array[float],
++    fractions: wp.array[float],
++):
++    i = wp.tid()
++    d_len = wp.length(displacement[i])
++    r = min_safe_dist[i]
++    if d_len > 1.0e-12 and r < d_len:
++        fractions[i] = wp.clamp(r / d_len, 0.0, 1.0)
++
++
++@wp.func
++def _pack_octant_key(viol: float, pair: int, is_ee: int, role: int) -> wp.int64:
++    # Log-monotonic 31-bit quantization covers [1e-12, 1e+4] with 7+ digits + exact deterministic tie-break.
++    v_q = wp.clamp(
++        wp.int64(wp.floor((wp.log(wp.max(viol, 1.0e-12)) + 28.0) * 5.0e7)),
++        wp.int64(1),
++        wp.int64(2147483640),
++    )
++    tag = (wp.int64(pair) << wp.int64(3)) | (wp.int64(is_ee) << wp.int64(2)) | wp.int64(role)
++    return (v_q << wp.int64(32)) | (tag & wp.int64(0xFFFFFFFF))
++
++
++@wp.func
++def _dir_bin_index(m: wp.vec3, d_proj_v: wp.vec3) -> int:
++    # 24 bins = 8 octants x 3 approach-angle bands (grazing / oblique / head-on)
++    # so curved-surface facets at different angles are captured in Round 0 without colliding.
++    oct = int(0)
++    if m[0] >= 0.0:
++        oct += 1
++    if m[1] >= 0.0:
++        oct += 2
++    if m[2] >= 0.0:
++        oct += 4
++    d_len = wp.length(d_proj_v)
++    c = wp.dot(m, d_proj_v) / wp.max(d_len, 1.0e-12)
++    band = int(0)
++    if c >= 0.70:
++        band = 2
++    elif c >= 0.35:
++        band = 1
++    return oct * 3 + band
++
++
++@wp.func
++def _select_octant_halfspace(
++    vertex: int,
++    pos: wp.vec3,
++    d_orig_v: wp.vec3,
++    d_proj_v: wp.vec3,
++    outward_n: wp.vec3,
++    plane: wp.vec3,
++    gamma: float,
++    eps: float,
++    pair: int,
++    is_ee: int,
++    role: int,
++    record_iso: int,
++    iso_fractions: wp.array[float],
++    oct_key: wp.array2d[wp.int64],
++    v_next_active: wp.array[wp.int32],
++    next_active_flag: wp.array[wp.int32],
++):
++    if record_iso != 0:
++        t = plane_truncation_t(pos, d_orig_v, outward_n, plane, gamma, eps)
++        if t < 1.0:
++            wp.atomic_min(iso_fractions, vertex, t)
++
++    if wp.length_sq(d_proj_v) <= 1.0e-24:
++        return
++
++    s0 = wp.dot(outward_n, pos - plane) - eps
++    m = -outward_n
++    b = float(0.0)
++    if s0 > 0.0:
++        b = gamma * s0
++    viol = wp.dot(m, d_proj_v) - b
++    if viol > 0.0:
++        b_idx = _dir_bin_index(m, d_proj_v)
++        key = _pack_octant_key(viol, pair, is_ee, role)
++        wp.atomic_max(oct_key, vertex, b_idx, key)
++        v_next_active[vertex] = 1
++        wp.atomic_max(next_active_flag, 0, 1)
++
++
++@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
++def _init_polydat(
++    proposed: wp.array[wp.vec3], origin: wp.array[wp.vec3],
++    displacement: wp.array[wp.vec3], d_proj: wp.array[wp.vec3],
++    vert_bounds: wp.array2d[wp.vec3], fractions: wp.array[float],
++    t_iso_buf: wp.array[float], plane_count: wp.array[wp.int32],
++    oct_key: wp.array2d[wp.int64],
++    v_act_a: wp.array[wp.int32], v_act_b: wp.array[wp.int32],
++    flag_a: wp.array[wp.int32], flag_b: wp.array[wp.int32],
++    refresh: wp.array[wp.int32],
++):
++    i = wp.tid()
++    p = origin[i]
++    d = proposed[i] - p
++    displacement[i] = d
++    d_proj[i] = d
++    blo, bhi = _expand_box(p, p, wp.length(d))
++    vert_bounds[i, 0] = blo
++    vert_bounds[i, 1] = bhi
++    fractions[i] = 1.0
++    t_iso_buf[i] = 1.0
++    plane_count[i] = 0
++    v_act_a[i] = 1
++    v_act_b[i] = 0
++    for b_idx in range(_POLY_BINS):
++        oct_key[i, b_idx] = wp.int64(0)
++    if i == 0:
++        flag_a[0] = 1
++        flag_b[0] = 0
++        refresh[0] = 0
++        if refresh.shape[0] > 1:
++            refresh[1] = 0
++
++
++@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
++def _vt_select_polydat(
++    origin: wp.array[wp.vec3], d_orig: wp.array[wp.vec3], d_proj: wp.array[wp.vec3],
++    vert_bounds: wp.array2d[wp.vec3], face_bounds: wp.array2d[wp.vec3],
++    faces: wp.array2d[wp.int32], vertex_ids: wp.array[wp.int32], face_ids: wp.array[wp.int32],
++    pair_counts: wp.array[int], stride: int, gamma: float, record_iso: int,
++    v_active: wp.array[wp.int32], active_flag: wp.array[wp.int32],
++    iso_fractions: wp.array[float], oct_key: wp.array2d[wp.int64],
++    v_next_active: wp.array[wp.int32], next_active_flag: wp.array[wp.int32],
++):
++    if active_flag[0] == 0:
++        return
++    count = vertex_ids.shape[0]
++    if pair_counts.shape[0] > 0:
++        count = int(pair_counts[0])
++    for pair in range(wp.tid(), count, stride):
++        v = int(vertex_ids[pair])
++        f = int(face_ids[pair])
++        t0, t1, t2 = faces[f, 0], faces[f, 1], faces[f, 2]
++        av = v_active[v]
++        a0 = v_active[t0]
++        a1 = v_active[t1]
++        a2 = v_active[t2]
++        if av == 0 and a0 == 0 and a1 == 0 and a2 == 0:
++            continue
++        if _aabbs_separated(vert_bounds[v, 0], vert_bounds[v, 1], face_bounds[f, 0], face_bounds[f, 1]):
++            continue
++        dv, dt0, dt1, dt2 = d_orig[v], d_orig[t0], d_orig[t1], d_orig[t2]
++        if (wp.length_sq(dv) == 0.0 and wp.length_sq(dt0) == 0.0
++                and wp.length_sq(dt1) == 0.0 and wp.length_sq(dt2) == 0.0):
++            continue
++        pv, p0, p1, p2 = origin[v], origin[t0], origin[t1], origin[t2]
++        valid, normal, plane, eps = vt_division_plane(pv, dv, p0, dt0, p1, dt1, p2, dt2)
++        if valid:
++            if av != 0:
++                _select_octant_halfspace(
++                    v, pv, dv, d_proj[v], normal, plane, gamma, eps,
++                    pair, 0, 0, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
++            if a0 != 0:
++                _select_octant_halfspace(
++                    t0, p0, dt0, d_proj[t0], -normal, plane, gamma, eps,
++                    pair, 0, 1, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
++            if a1 != 0:
++                _select_octant_halfspace(
++                    t1, p1, dt1, d_proj[t1], -normal, plane, gamma, eps,
++                    pair, 0, 2, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
++            if a2 != 0:
++                _select_octant_halfspace(
++                    t2, p2, dt2, d_proj[t2], -normal, plane, gamma, eps,
++                    pair, 0, 3, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
++
++
++@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
++def _ee_select_polydat(
++    origin: wp.array[wp.vec3], d_orig: wp.array[wp.vec3], d_proj: wp.array[wp.vec3],
++    edge_bounds: wp.array2d[wp.vec3],
++    edges: wp.array2d[wp.int32], edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
++    pair_counts: wp.array[int], stride: int, gamma: float, record_iso: int,
++    v_active: wp.array[wp.int32], active_flag: wp.array[wp.int32],
++    iso_fractions: wp.array[float], oct_key: wp.array2d[wp.int64],
++    v_next_active: wp.array[wp.int32], next_active_flag: wp.array[wp.int32],
++):
++    if active_flag[0] == 0:
++        return
++    count = edge_a.shape[0]
++    if pair_counts.shape[0] > 0:
++        count = int(pair_counts[1])
++    for pair in range(wp.tid(), count, stride):
++        ea = int(edge_a[pair])
++        eb = int(edge_b[pair])
++        a0, a1 = edges[ea, 0], edges[ea, 1]
++        b0, b1 = edges[eb, 0], edges[eb, 1]
++        aa0 = v_active[a0]
++        aa1 = v_active[a1]
++        ab0 = v_active[b0]
++        ab1 = v_active[b1]
++        if aa0 == 0 and aa1 == 0 and ab0 == 0 and ab1 == 0:
++            continue
++        if _aabbs_separated(edge_bounds[ea, 0], edge_bounds[ea, 1], edge_bounds[eb, 0], edge_bounds[eb, 1]):
++            continue
++        da0, da1, db0, db1 = d_orig[a0], d_orig[a1], d_orig[b0], d_orig[b1]
++        if (wp.length_sq(da0) == 0.0 and wp.length_sq(da1) == 0.0
++                and wp.length_sq(db0) == 0.0 and wp.length_sq(db1) == 0.0):
++            continue
++        pa0, pa1, pb0, pb1 = origin[a0], origin[a1], origin[b0], origin[b1]
++        valid, normal, plane, eps = ee_division_plane(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
++        if valid:
++            if aa0 != 0:
++                _select_octant_halfspace(
++                    a0, pa0, da0, d_proj[a0], normal, plane, gamma, eps,
++                    pair, 1, 0, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
++            if aa1 != 0:
++                _select_octant_halfspace(
++                    a1, pa1, da1, d_proj[a1], normal, plane, gamma, eps,
++                    pair, 1, 1, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
++            if ab0 != 0:
++                _select_octant_halfspace(
++                    b0, pb0, db0, d_proj[b0], -normal, plane, gamma, eps,
++                    pair, 1, 2, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
++            if ab1 != 0:
++                _select_octant_halfspace(
++                    b1, pb1, db1, d_proj[b1], -normal, plane, gamma, eps,
++                    pair, 1, 3, record_iso, iso_fractions, oct_key, v_next_active, next_active_flag)
++
++
++@wp.func
++def _solve_3d_qp_gi(
++    i: int,
++    planes: wp.array2d[wp.vec4],
++    n_planes: int,
++    d0: wp.vec3,
++    d0_len: float,
++    off: wp.vec3,
++    r_eff: float,
++    max_pivots: int,
++) -> wp.vec3:
++    """Exact 3D active-set QP (Goldfarb-Idnani) in GPU registers:
++    min 0.5 ||d - d_start||^2  s.t.  m_k^T d <= 0.9995 * b_k  (k=0..n_planes-1, b_k >= 0).
++    Converges in 1-5 pivots to FP32 precision even for near-parallel curved-surface facets.
++    """
++    # Clamp target onto broad-phase ball first so linear QP target is already inside the ball.
++    tb0 = off + d0
++    tb0_len = wp.length(tb0)
++    if tb0_len > r_eff and tb0_len > 1.0e-12:
++        d_start = tb0 * (r_eff / tb0_len) - off
++    else:
++        d_start = d0
++
++    d = d_start
++    tol = 1.0e-7 * wp.max(d0_len, 1.0e-4)
++    zero_margin = 1.0e-6 * wp.max(d0_len, 1.0e-4)
++
++    # Register-resident active set of size <= 3 (in R^3, optimal active basis has size at most 3).
++    na = int(0)
++    ai0 = int(-1)
++    ai1 = int(-1)
++    ai2 = int(-1)
++    am0 = wp.vec3(0.0)
++    am1 = wp.vec3(0.0)
++    am2 = wp.vec3(0.0)
++    al0 = float(0.0)
++    al1 = float(0.0)
++    al2 = float(0.0)
++
++    for _outer in range(max_pivots):
++        # 1) Find the most violated constraint outside the active set.
++        best_k = int(-1)
++        best_v = tol
++        for k in range(n_planes):
++            if k == ai0 or k == ai1 or k == ai2:
++                continue
++            pk = planes[i, k]
++            mk = wp.vec3(pk[0], pk[1], pk[2])
++            bk = pk[3] * 0.9995
++            if pk[3] <= 1.0e-12:
++                bk = -zero_margin
++            v = wp.dot(mk, d) - bk
++            if v > best_v:
++                best_v = v
++                best_k = k
++        if best_k < 0:
++            break
++
++        pp = planes[i, best_k]
++        mp = wp.vec3(pp[0], pp[1], pp[2])
++        bp = pp[3] * 0.9995
++        if pp[3] <= 1.0e-12:
++            bp = -zero_margin
++        lp = float(0.0)
++
++        # 2) Inner dual active-set loop for adding constraint best_k (at most 4 drops).
++        failed = int(0)
++        for _inner in range(5):
++            viol = wp.dot(mp, d) - bp
++            if viol <= tol:
++                break
++
++            r0 = float(0.0)
++            r1 = float(0.0)
++            r2 = float(0.0)
++            z = -mp
++
++            if na == 1:
++                r0 = wp.dot(am0, mp)
++                z = -mp + r0 * am0
++            elif na == 2:
++                g01 = wp.dot(am0, am1)
++                det = 1.0 - g01 * g01
++                c0 = wp.dot(am0, mp)
++                c1 = wp.dot(am1, mp)
++                inv_det = 1.0 / wp.max(det, 1.0e-12)
++                r0 = (c0 - g01 * c1) * inv_det
++                r1 = (c1 - g01 * c0) * inv_det
++                z = -mp + r0 * am0 + r1 * am1
++            elif na == 3:
++                g01 = wp.dot(am0, am1)
++                g02 = wp.dot(am0, am2)
++                g12 = wp.dot(am1, am2)
++                cof00 = 1.0 - g12 * g12
++                cof01 = g02 * g12 - g01
++                cof02 = g01 * g12 - g02
++                cof11 = 1.0 - g02 * g02
++                cof12 = g01 * g02 - g12
++                cof22 = 1.0 - g01 * g01
++                det = cof00 + g01 * cof01 + g02 * cof02
++                c0 = wp.dot(am0, mp)
++                c1 = wp.dot(am1, mp)
++                c2 = wp.dot(am2, mp)
++                inv_det = 1.0 / wp.max(det, 1.0e-12)
++                r0 = (cof00 * c0 + cof01 * c1 + cof02 * c2) * inv_det
++                r1 = (cof01 * c0 + cof11 * c1 + cof12 * c2) * inv_det
++                r2 = (cof02 * c0 + cof12 * c1 + cof22 * c2) * inv_det
++                z = wp.vec3(0.0)
++
++            # Dual blocking step t1 = min_{j in A, r_j > 0} (lambda_j / r_j).
++            t1 = float(1.0e30)
++            drop_slot = int(-1)
++            if na >= 1 and r0 > 1.0e-10:
++                cand = al0 / r0
++                if cand < t1:
++                    t1 = cand
++                    drop_slot = 0
++            if na >= 2 and r1 > 1.0e-10:
++                cand = al1 / r1
++                if cand < t1:
++                    t1 = cand
++                    drop_slot = 1
++            if na >= 3 and r2 > 1.0e-10:
++                cand = al2 / r2
++                if cand < t1:
++                    t1 = cand
++                    drop_slot = 2
++
++            # Primal step t2 to satisfy m_p^T (d + t2 * z) = b_p.
++            z2 = wp.length_sq(z)
++            t2 = float(1.0e30)
++            if na < 3 and z2 > 1.0e-6:
++                t2 = viol / z2
++
++            t = wp.min(t1, t2)
++            if t >= 1.0e29:
++                failed = 1
++                break
++
++            # Advance primal & dual variables.
++            if z2 > 1.0e-12 and na < 3:
++                d = d + t * z
++            if na >= 1:
++                al0 = wp.max(0.0, al0 - t * r0)
++            if na >= 2:
++                al1 = wp.max(0.0, al1 - t * r1)
++            if na >= 3:
++                al2 = wp.max(0.0, al2 - t * r2)
++            lp = lp + t
++
++            if t2 <= t1 and na < 3 and z2 > 1.0e-6:
++                # Full step: add best_k to active set and recompute d from dual to avoid FP32 drift.
++                if na == 0:
++                    ai0 = best_k
++                    am0 = mp
++                    al0 = lp
++                    na = 1
++                    d = d_start - al0 * am0
++                elif na == 1:
++                    ai1 = best_k
++                    am1 = mp
++                    al1 = lp
++                    na = 2
++                    d = d_start - al0 * am0 - al1 * am1
++                else:
++                    ai2 = best_k
++                    am2 = mp
++                    al2 = lp
++                    na = 3
++                    d = d_start - al0 * am0 - al1 * am1 - al2 * am2
++                break
++            else:
++                # Partial dual step: drop blocking constraint drop_slot and continue inner loop.
++                if drop_slot < 0:
++                    failed = 1
++                    break
++                if drop_slot == 0:
++                    ai0 = ai1
++                    am0 = am1
++                    al0 = al1
++                    ai1 = ai2
++                    am1 = am2
++                    al1 = al2
++                    ai2 = -1
++                    al2 = 0.0
++                elif drop_slot == 1:
++                    ai1 = ai2
++                    am1 = am2
++                    al1 = al2
++                    ai2 = -1
++                    al2 = 0.0
++                else:
++                    ai2 = -1
++                    al2 = 0.0
++                na -= 1
++                # Recompute d consistently from remaining active set + lp * mp.
++                d = d_start - lp * mp
++                if na >= 1:
++                    d = d - al0 * am0
++                if na >= 2:
++                    d = d - al1 * am1
++
++        if failed != 0:
++            break
++
++    # 3) Lightweight primal polish ONLY if tiny residual remains (e.g. near-degenerate 4-plane apex).
++    for _pol in range(8):
++        max_v = float(0.0)
++        for k in range(n_planes):
++            pk = planes[i, k]
++            mk = wp.vec3(pk[0], pk[1], pk[2])
++            bk = pk[3] * 0.9995
++            if pk[3] <= 1.0e-12:
++                bk = -zero_margin
++            v = wp.dot(mk, d) - bk
++            if v > 0.0:
++                d = d - v * mk
++                if v > max_v:
++                    max_v = v
++        if max_v <= tol:
++            break
++
++    # 4) Polish tiny FP32 residuals on zero-slack (b == 0) constraints strictly outward so plane_truncation_t == 1.0.
++    eps_zero = 2.0e-6 * wp.max(d0_len, 1.0e-4)
++    for k in range(n_planes):
++        pk = planes[i, k]
++        if pk[3] <= 1.0e-12:
++            mk = wp.vec3(pk[0], pk[1], pk[2])
++            md = wp.dot(mk, d)
++            if md > 0.0 and md <= eps_zero:
++                d = d - (md + 1.0e-7 * wp.max(d0_len, 1.0e-4)) * mk
++
++    return d
++
++
++@wp.func
++def _certify_and_clamp_poly(
++    i: int,
++    planes: wp.array2d[wp.vec4],
++    n_planes: int,
++    d: wp.vec3,
++    d0: wp.vec3,
++    d0_len: float,
++    t_iso: float,
++    stats: wp.array[wp.int32],
++) -> wp.vec3:
++    alpha = float(1.0)
++    hard_block = int(0)
++    for k in range(n_planes):
++        pk = planes[i, k]
++        mk = wp.vec3(pk[0], pk[1], pk[2])
++        b = pk[3]
++        md = wp.dot(mk, d)
++        if md > b:
++            if b <= 1.0e-12:
++                hard_block = 1
++                alpha = 0.0
++            else:
++                a_k = b / md
++                if a_k < alpha:
++                    alpha = a_k
++
++    if hard_block != 0 or alpha < 1.0:
++        wp.atomic_add(stats, 2, 1)  # fallback_verts
++        d_scaled = d * (alpha * 0.999)
++        d_iso = d0 * t_iso
++        if hard_block != 0 or wp.length_sq(d_scaled) < wp.length_sq(d_iso):
++            iso_ok = int(1)
++            if hard_block != 0:
++                for k in range(n_planes):
++                    pk = planes[i, k]
++                    if pk[3] <= 1.0e-12 and wp.dot(wp.vec3(pk[0], pk[1], pk[2]), d_iso) > 0.0:
++                        iso_ok = 0
++            if iso_ok != 0:
++                d = d_iso
++            else:
++                d = wp.vec3(0.0)
++                wp.atomic_add(stats, 3, 1)  # infeasible_zero_verts
++        else:
++            d = d_scaled
++
++    # Enforce strict non-expansiveness ||d|| <= ||d_orig|| so Pass 1 expanded AABBs remain 100% valid.
++    d_len = wp.length(d)
++    if d_len > d0_len and d_len > 1.0e-12:
++        d = d * (d0_len / d_len)
++    return d
++
++
++@wp.func
++def _reconstruct_octant_plane(
++    key: wp.int64,
++    origin: wp.array[wp.vec3],
++    d_orig: wp.array[wp.vec3],
++    faces: wp.array2d[wp.int32],
++    edges: wp.array2d[wp.int32],
++    vertex_ids: wp.array[wp.int32],
++    face_ids: wp.array[wp.int32],
++    edge_a: wp.array[wp.int32],
++    edge_b: wp.array[wp.int32],
++    gamma: float,
++):
++    tag = key & wp.int64(0xFFFFFFFF)
++    role = int(tag & wp.int64(3))
++    is_ee = int((tag >> wp.int64(2)) & wp.int64(1))
++    pair = int(tag >> wp.int64(3))
++    if is_ee == 0:
++        v = int(vertex_ids[pair])
++        f = int(face_ids[pair])
++        t0 = int(faces[f, 0])
++        t1 = int(faces[f, 1])
++        t2 = int(faces[f, 2])
++        pv, p0, p1, p2 = origin[v], origin[t0], origin[t1], origin[t2]
++        dv, dt0, dt1, dt2 = d_orig[v], d_orig[t0], d_orig[t1], d_orig[t2]
++        valid, normal, plane, eps = vt_division_plane(pv, dv, p0, dt0, p1, dt1, p2, dt2)
++        if not valid:
++            return False, wp.vec4(0.0)
++        out_n = normal
++        pos_r = pv
++        if role == 1:
++            out_n = -normal
++            pos_r = p0
++        elif role == 2:
++            out_n = -normal
++            pos_r = p1
++        elif role == 3:
++            out_n = -normal
++            pos_r = p2
++        s0 = wp.dot(out_n, pos_r - plane) - eps
++        m = -out_n
++        b = float(0.0)
++        if s0 > 0.0:
++            b = gamma * s0
++        return True, wp.vec4(m[0], m[1], m[2], b)
++    else:
++        ea = int(edge_a[pair])
++        eb = int(edge_b[pair])
++        a0 = int(edges[ea, 0])
++        a1 = int(edges[ea, 1])
++        b0 = int(edges[eb, 0])
++        b1 = int(edges[eb, 1])
++        pa0, pa1, pb0, pb1 = origin[a0], origin[a1], origin[b0], origin[b1]
++        da0, da1, db0, db1 = d_orig[a0], d_orig[a1], d_orig[b0], d_orig[b1]
++        valid, normal, plane, eps = ee_division_plane(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
++        if not valid:
++            return False, wp.vec4(0.0)
++        out_n = normal
++        pos_r = pa0
++        if role == 1:
++            pos_r = pa1
++        elif role == 2:
++            out_n = -normal
++            pos_r = pb0
++        elif role == 3:
++            out_n = -normal
++            pos_r = pb1
++        s0 = wp.dot(out_n, pos_r - plane) - eps
++        m = -out_n
++        b = float(0.0)
++        if s0 > 0.0:
++            b = gamma * s0
++        return True, wp.vec4(m[0], m[1], m[2], b)
++
++
++@wp.kernel(module="unique", module_options={"fuse_fp": False, "enable_backward": False})
++def _commit_and_solve_polydat(
++    reference: wp.array[wp.vec3],
++    origin: wp.array[wp.vec3],
++    d_orig: wp.array[wp.vec3],
++    faces: wp.array2d[wp.int32],
++    edges: wp.array2d[wp.int32],
++    vertex_ids: wp.array[wp.int32],
++    face_ids: wp.array[wp.int32],
++    edge_a: wp.array[wp.int32],
++    edge_b: wp.array[wp.int32],
++    gamma: float,
++    radius: float,
++    max_iters: int,
++    round_idx: int,
++    fractions: wp.array[float],
++    t_iso_buf: wp.array[float],
++    oct_key: wp.array2d[wp.int64],
++    planes: wp.array2d[wp.vec4],
++    plane_count: wp.array[wp.int32],
++    v_prev_active: wp.array[wp.int32],
++    prev_flag: wp.array[wp.int32],
++    v_next_active: wp.array[wp.int32],
++    next_flag: wp.array[wp.int32],
++    d_proj: wp.array[wp.vec3],
++    stats: wp.array[wp.int32],
++):
++    i = wp.tid()
++    if round_idx == 0:
++        t_iso_buf[i] = fractions[i]
++        fractions[i] = 1.0
++
++    # Clear previous round's active bit so prev_flag/v_prev_active are ready for next ping-pong swap.
++    v_prev_active[i] = 0
++    if i == 0:
++        prev_flag[0] = 0
++
++    if next_flag[0] == 0:
++        return
++    if v_next_active[i] == 0:
++        return
++
++    if round_idx == 0:
++        wp.atomic_add(stats, 0, 1)  # clipped_verts
++    else:
++        wp.atomic_add(stats, 1, 1)  # multi_round_verts (cutting-plane iterations > 1)
++
++    n_p = plane_count[i]
++    for b_idx in range(_POLY_BINS):
++        key = oct_key[i, b_idx]
++        if key != wp.int64(0):
++            oct_key[i, b_idx] = wp.int64(0)
++            ok, pl = _reconstruct_octant_plane(
++                key, origin, d_orig, faces, edges, vertex_ids, face_ids, edge_a, edge_b, gamma
++            )
++            if ok and n_p < _POLY_TOTAL_SLOTS:
++                planes[i, n_p] = pl
++                n_p += 1
++
++    plane_count[i] = n_p
++    if n_p <= 0:
++        v_next_active[i] = 0
++        return
++
++    d0 = d_orig[i]
++    d0_len = wp.length(d0)
++    t_iso = t_iso_buf[i]
++    off = origin[i] - reference[i]
++    r_eff = wp.max(radius, wp.length(off))
++
++    d = _solve_3d_qp_gi(i, planes, n_p, d0, d0_len, off, r_eff, max_iters)
++    d = _certify_and_clamp_poly(i, planes, n_p, d, d0, d0_len, t_iso, stats)
++    d_proj[i] = d
++
++
++@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
++def _vt_certify_polydat(
++    origin: wp.array[wp.vec3], d_orig: wp.array[wp.vec3], d_proj: wp.array[wp.vec3],
++    vert_bounds: wp.array2d[wp.vec3], face_bounds: wp.array2d[wp.vec3],
++    faces: wp.array2d[wp.int32], vertex_ids: wp.array[wp.int32], face_ids: wp.array[wp.int32],
++    pair_counts: wp.array[int], stride: int, gamma: float,
++    v_overflow: wp.array[wp.int32], overflow_flag: wp.array[wp.int32],
++    fractions: wp.array[float],
++):
++    if overflow_flag[0] == 0:
++        return
++    count = vertex_ids.shape[0]
++    if pair_counts.shape[0] > 0:
++        count = int(pair_counts[0])
++    for pair in range(wp.tid(), count, stride):
++        v = int(vertex_ids[pair])
++        f = int(face_ids[pair])
++        t0, t1, t2 = faces[f, 0], faces[f, 1], faces[f, 2]
++        ov_v = v_overflow[v]
++        ov_0 = v_overflow[t0]
++        ov_1 = v_overflow[t1]
++        ov_2 = v_overflow[t2]
++        if ov_v == 0 and ov_0 == 0 and ov_1 == 0 and ov_2 == 0:
++            continue
++        if _aabbs_separated(vert_bounds[v, 0], vert_bounds[v, 1], face_bounds[f, 0], face_bounds[f, 1]):
++            continue
++        dv, dt0, dt1, dt2 = d_orig[v], d_orig[t0], d_orig[t1], d_orig[t2]
++        if (wp.length_sq(dv) == 0.0 and wp.length_sq(dt0) == 0.0
++                and wp.length_sq(dt1) == 0.0 and wp.length_sq(dt2) == 0.0):
++            continue
++        pv, p0, p1, p2 = origin[v], origin[t0], origin[t1], origin[t2]
++        valid, normal, plane, eps = vt_division_plane(pv, dv, p0, dt0, p1, dt1, p2, dt2)
++        if valid:
++            if ov_v != 0:
++                _clip_vertex(v, pv, d_proj[v], normal, plane, gamma, eps, fractions)
++            if ov_0 != 0:
++                _clip_vertex(t0, p0, d_proj[t0], -normal, plane, gamma, eps, fractions)
++            if ov_1 != 0:
++                _clip_vertex(t1, p1, d_proj[t1], -normal, plane, gamma, eps, fractions)
++            if ov_2 != 0:
++                _clip_vertex(t2, p2, d_proj[t2], -normal, plane, gamma, eps, fractions)
++
++
++@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
++def _ee_certify_polydat(
++    origin: wp.array[wp.vec3], d_orig: wp.array[wp.vec3], d_proj: wp.array[wp.vec3],
++    edge_bounds: wp.array2d[wp.vec3],
++    edges: wp.array2d[wp.int32], edge_a: wp.array[wp.int32], edge_b: wp.array[wp.int32],
++    pair_counts: wp.array[int], stride: int, gamma: float,
++    v_overflow: wp.array[wp.int32], overflow_flag: wp.array[wp.int32],
++    fractions: wp.array[float],
++):
++    if overflow_flag[0] == 0:
++        return
++    count = edge_a.shape[0]
++    if pair_counts.shape[0] > 0:
++        count = int(pair_counts[1])
++    for pair in range(wp.tid(), count, stride):
++        ea = int(edge_a[pair])
++        eb = int(edge_b[pair])
++        a0, a1 = edges[ea, 0], edges[ea, 1]
++        b0, b1 = edges[eb, 0], edges[eb, 1]
++        ov_a0 = v_overflow[a0]
++        ov_a1 = v_overflow[a1]
++        ov_b0 = v_overflow[b0]
++        ov_b1 = v_overflow[b1]
++        if ov_a0 == 0 and ov_a1 == 0 and ov_b0 == 0 and ov_b1 == 0:
++            continue
++        if _aabbs_separated(edge_bounds[ea, 0], edge_bounds[ea, 1], edge_bounds[eb, 0], edge_bounds[eb, 1]):
++            continue
++        da0, da1, db0, db1 = d_orig[a0], d_orig[a1], d_orig[b0], d_orig[b1]
++        if (wp.length_sq(da0) == 0.0 and wp.length_sq(da1) == 0.0
++                and wp.length_sq(db0) == 0.0 and wp.length_sq(db1) == 0.0):
++            continue
++        pa0, pa1, pb0, pb1 = origin[a0], origin[a1], origin[b0], origin[b1]
++        valid, normal, plane, eps = ee_division_plane(pa0, da0, pa1, da1, pb0, db0, pb1, db1)
++        if valid:
++            if ov_a0 != 0:
++                _clip_vertex(a0, pa0, d_proj[a0], normal, plane, gamma, eps, fractions)
++            if ov_a1 != 0:
++                _clip_vertex(a1, pa1, d_proj[a1], normal, plane, gamma, eps, fractions)
++            if ov_b0 != 0:
++                _clip_vertex(b0, pb0, d_proj[b0], -normal, plane, gamma, eps, fractions)
++            if ov_b1 != 0:
++                _clip_vertex(b1, pb1, d_proj[b1], -normal, plane, gamma, eps, fractions)
++
 +
  class DAT:
      """Divide and Truncate (DAT) to guarantee intersection-free vertex updates."""
  
-@@ -201,15 +707,23 @@ class DAT:
+-    def __init__(self, model, *, query_radius=0.02, gamma=0.85):
++    def __init__(self, model, *, query_radius=0.02, gamma=0.85, mode: str = "iso_dat", poly_iters: int = 24):
++        if mode not in DAT_MODES:
++            raise ValueError(f"Unknown DAT mode: {mode!r}, expected one of {DAT_MODES}")
+         wp.init()
+         self.launcher = KernelLauncher(max_blocks=wp.get_device(str(model.rest.device)).sm_count * 16)
+         self.query_radius = query_radius
+         self.gamma = gamma
++        self.mode = mode
++        self.poly_iters = int(poly_iters)
++        self._device = model.rest.device
++        self._num_verts = len(model.rest)
+         self._empty_counts = model.rest.new_empty(0, dtype=torch.int32)
+         self._faces_i32 = model.faces.to(torch.int32).contiguous()
+         self._edges_i32 = model.edges.to(torch.int32).contiguous()
+@@ -197,19 +1554,77 @@ class DAT:
+         self._faces_wp = from_torch(self._faces_i32)
+         self._edges_wp = from_torch(self._edges_i32)
+ 
+-        num_verts = len(model.rest)
++        num_verts = self._num_verts
          self._displacement = model.rest.new_empty((num_verts, 3))
          self._vert_bounds = model.rest.new_empty((num_verts, 2, 3))
          self._fractions = model.rest.new_empty(num_verts)
@@ -1427,27 +2350,194 @@ index 3ce03c7..97b4abc 100644
 +        self._relax_graph_key = None
 +        self._relax_origin_buf = None
 +        self._relax_prop_buf = None
++
++        self._min_safe_dist = None
++        self._min_safe_dist_wp = None
++        self._poly_planes = None
++        self._poly_stats = torch.zeros(4, dtype=torch.int32, device=self._device)
++        self._poly_stats_wp = from_torch(self._poly_stats)
++        if mode == "iso_ogc":
++            self._ensure_ogc_buffers()
++        elif mode == "aniso_polydat":
++            self._ensure_poly_buffers()
++
++    def _ensure_ogc_buffers(self):
++        if self._min_safe_dist is None:
++            self._min_safe_dist = torch.empty(self._num_verts, dtype=torch.float32, device=self._device)
++            self._min_safe_dist_wp = from_torch(self._min_safe_dist)
++
++    def _ensure_poly_buffers(self):
++        if self._poly_planes is None:
++            nv = self._num_verts
++            slots = int(_POLY_TOTAL_SLOTS)
++            self._poly_planes = torch.empty((nv, slots, 4), dtype=torch.float32, device=self._device)
++            self._poly_plane_count = torch.empty(nv, dtype=torch.int32, device=self._device)
++            self._poly_oct_key = torch.empty((nv, int(_POLY_BINS)), dtype=torch.int64, device=self._device)
++            self._poly_d_proj = torch.empty((nv, 3), dtype=torch.float32, device=self._device)
++            self._poly_t_iso = torch.empty(nv, dtype=torch.float32, device=self._device)
++            self._poly_v_act_a = torch.empty(nv, dtype=torch.int32, device=self._device)
++            self._poly_v_act_b = torch.empty(nv, dtype=torch.int32, device=self._device)
++            self._poly_flag_a = torch.empty(1, dtype=torch.int32, device=self._device)
++            self._poly_flag_b = torch.empty(1, dtype=torch.int32, device=self._device)
++            self._poly_planes_wp = from_torch(self._poly_planes, dtype=wp.vec4)
++            self._poly_plane_count_wp = from_torch(self._poly_plane_count)
++            self._poly_oct_key_wp = from_torch(self._poly_oct_key, dtype=wp.int64)
++            self._poly_d_proj_wp = from_torch(self._poly_d_proj, dtype=wp.vec3)
++            self._poly_t_iso_wp = from_torch(self._poly_t_iso)
++            self._poly_v_act_a_wp = from_torch(self._poly_v_act_a)
++            self._poly_v_act_b_wp = from_torch(self._poly_v_act_b)
++            self._poly_flag_a_wp = from_torch(self._poly_flag_a)
++            self._poly_flag_b_wp = from_torch(self._poly_flag_b)
++
++    def reset_poly_stats(self):
++        self._poly_stats.zero_()
++
++    def get_poly_stats(self) -> dict:
++        s = self._poly_stats.tolist()
++        return {
++            "clipped_verts": int(s[0]),
++            "overflow_verts": int(s[1]),
++            "fallback_verts": int(s[2]),
++            "infeasible_zero_verts": int(s[3]),
++        }
  
      @property
      def radius(self):
-@@ -217,7 +731,8 @@ class DAT:
+@@ -217,7 +1632,13 @@ class DAT:
  
      @torch.no_grad()
      def project(self, snapshot: ContactSnapshot, proposed: torch.Tensor, current: torch.Tensor,
 -                *, pair_counts=None, track_moved_from: int = -1) -> Projection:
 +                *, pair_counts=None, track_moved_from: int = -1,
-+                decoupled_sliding: bool = False, tangent_keep: float = 1.0) -> Projection:
++                decoupled_sliding: bool = False, tangent_keep: float = 1.0,
++                mode: str | None = None) -> Projection:
++        active_mode = self.mode if mode is None else mode
++        if active_mode not in DAT_MODES:
++            raise ValueError(f"Unknown DAT mode: {active_mode!r}")
++
          positions = torch.empty_like(current, memory_format=torch.contiguous_format)
          refresh_len = 2 if track_moved_from >= 0 else 1
          refresh = torch.empty(refresh_len, device=current.device, dtype=torch.int32)
-@@ -230,10 +745,11 @@ class DAT:
+@@ -229,11 +1650,123 @@ class DAT:
+         vt_n = pairs.vertex_ids.numel()
          ee_n = pairs.edge_a.numel()
  
++        if active_mode == "iso_ogc":
++            self._ensure_ogc_buffers()
++        elif active_mode == "aniso_polydat":
++            self._ensure_poly_buffers()
++
          with wp.ScopedStream(warp_stream(current.device), sync_enter=False, sync_exit=False):
 -            self.launcher.launch(_init_projection, len(current), [
 -                (proposed, wp.vec3), origin_arg, self._disp_wp,
 -                self._vert_bounds_wp, self._fractions_wp, refresh])
 -            if vt_n or ee_n:
++            if active_mode == "iso_ogc":
++                self.launcher.launch(_init_ogc, len(current), [
++                    (proposed, wp.vec3), origin_arg, self._disp_wp,
++                    self._vert_bounds_wp, self._fractions_wp, self._min_safe_dist_wp, refresh])
++                if vt_n or ee_n:
++                    nf = len(self._faces_i32) if vt_n else 0
++                    ne = len(self._edges_i32) if ee_n else 0
++                    fb_wp = self._face_bounds_wp if vt_n else self._empty_bounds_wp
++                    eb_wp = self._edge_bounds_wp if ee_n else self._empty_bounds_wp
++                    self.launcher.launch(_build_prim_bounds, max(nf, ne), inputs=[
++                        origin_arg, self._disp_wp, self._faces_wp, self._edges_wp, fb_wp, eb_wp])
++                    max_threads = self.launcher.max_blocks * 256
++                    if vt_n:
++                        stride = min(vt_n, max_threads) if max_threads else vt_n
++                        self.launcher.launch(_vt_ogc, stride, inputs=[
++                            origin_arg, self._disp_wp, self._vert_bounds_wp, fb_wp, self._faces_wp,
++                            pairs.vertex_ids, pairs.face_ids,
++                            counts_arg, stride, self.gamma, self._min_safe_dist_wp])
++                    if ee_n:
++                        stride = min(ee_n, max_threads) if max_threads else ee_n
++                        self.launcher.launch(_ee_ogc, stride, inputs=[
++                            origin_arg, self._disp_wp, eb_wp, self._edges_wp,
++                            pairs.edge_a, pairs.edge_b,
++                            counts_arg, stride, self.gamma, self._min_safe_dist_wp])
++                    self.launcher.launch(_finalize_ogc_fractions, len(current), [
++                        self._disp_wp, self._min_safe_dist_wp, self._fractions_wp])
++                self.launcher.launch(_apply_truncation, len(current), [
++                    (snapshot.reference, wp.vec3), origin_arg, self._disp_wp, self._fractions_wp,
++                    self.radius, (positions, wp.vec3), self.radius * (1 - 1e-6),
++                    track_moved_from, refresh])
++                return Projection(positions, refresh)
++
++            if active_mode == "aniso_polydat":
++                self.launcher.launch(_init_polydat, len(current), [
++                    (proposed, wp.vec3), origin_arg, self._disp_wp, self._poly_d_proj_wp,
++                    self._vert_bounds_wp, self._fractions_wp,
++                    self._poly_t_iso_wp, self._poly_plane_count_wp,
++                    self._poly_oct_key_wp,
++                    self._poly_v_act_a_wp, self._poly_v_act_b_wp,
++                    self._poly_flag_a_wp, self._poly_flag_b_wp, refresh])
++                if vt_n or ee_n:
++                    nf = len(self._faces_i32) if vt_n else 0
++                    ne = len(self._edges_i32) if ee_n else 0
++                    fb_wp = self._face_bounds_wp if vt_n else self._empty_bounds_wp
++                    eb_wp = self._edge_bounds_wp if ee_n else self._empty_bounds_wp
++                    self.launcher.launch(_build_prim_bounds, max(nf, ne), inputs=[
++                        origin_arg, self._disp_wp, self._faces_wp, self._edges_wp, fb_wp, eb_wp])
++                    max_threads = self.launcher.max_blocks * 256
++                    vt_stride = min(vt_n, max_threads) if (vt_n and max_threads) else vt_n
++                    ee_stride = min(ee_n, max_threads) if (ee_n and max_threads) else ee_n
++
++                    # Deterministic multi-round Octant-Max cutting-plane + exact 3D Goldfarb-Idnani QP.
++                    # Ping-pong active vertex masks guarantee zero slot overflow & bit-for-bit determinism.
++                    v_in, v_out = self._poly_v_act_a_wp, self._poly_v_act_b_wp
++                    f_in, f_out = self._poly_flag_a_wp, self._poly_flag_b_wp
++                    for r in range(_POLY_MAX_ROUNDS):
++                        rec_iso = 1 if r == 0 else 0
++                        if vt_n:
++                            self.launcher.launch(_vt_select_polydat, vt_stride, inputs=[
++                                origin_arg, self._disp_wp, self._poly_d_proj_wp,
++                                self._vert_bounds_wp, fb_wp, self._faces_wp,
++                                pairs.vertex_ids, pairs.face_ids,
++                                counts_arg, vt_stride, self.gamma, rec_iso,
++                                v_in, f_in, self._fractions_wp, self._poly_oct_key_wp,
++                                v_out, f_out])
++                        if ee_n:
++                            self.launcher.launch(_ee_select_polydat, ee_stride, inputs=[
++                                origin_arg, self._disp_wp, self._poly_d_proj_wp,
++                                eb_wp, self._edges_wp,
++                                pairs.edge_a, pairs.edge_b,
++                                counts_arg, ee_stride, self.gamma, rec_iso,
++                                v_in, f_in, self._fractions_wp, self._poly_oct_key_wp,
++                                v_out, f_out])
++                        self.launcher.launch(_commit_and_solve_polydat, len(current), [
++                            (snapshot.reference, wp.vec3), origin_arg, self._disp_wp,
++                            self._faces_wp, self._edges_wp,
++                            pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b,
++                            self.gamma, self.radius, self.poly_iters, r,
++                            self._fractions_wp, self._poly_t_iso_wp,
++                            self._poly_oct_key_wp, self._poly_planes_wp, self._poly_plane_count_wp,
++                            v_in, f_in, v_out, f_out,
++                            self._poly_d_proj_wp, self._poly_stats_wp])
++                        v_in, v_out = v_out, v_in
++                        f_in, f_out = f_out, f_in
++
++                    # Final fixed-plane safety fuse ONLY if any vertex was still updated on the final round.
++                    if vt_n:
++                        self.launcher.launch(_vt_certify_polydat, vt_stride, inputs=[
++                            origin_arg, self._disp_wp, self._poly_d_proj_wp,
++                            self._vert_bounds_wp, fb_wp, self._faces_wp,
++                            pairs.vertex_ids, pairs.face_ids,
++                            counts_arg, vt_stride, self.gamma,
++                            v_in, f_in, self._fractions_wp])
++                    if ee_n:
++                        self.launcher.launch(_ee_certify_polydat, ee_stride, inputs=[
++                            origin_arg, self._disp_wp, self._poly_d_proj_wp,
++                            eb_wp, self._edges_wp,
++                            pairs.edge_a, pairs.edge_b,
++                            counts_arg, ee_stride, self.gamma,
++                            v_in, f_in, self._fractions_wp])
++                self.launcher.launch(_apply_truncation, len(current), [
++                    (snapshot.reference, wp.vec3), origin_arg, self._poly_d_proj_wp, self._fractions_wp,
++                    self.radius, (positions, wp.vec3), self.radius * (1 - 1e-6),
++                    track_moved_from, refresh])
++                return Projection(positions, refresh)
++
 +            if decoupled_sliding and (vt_n or ee_n):
 +                self.launcher.launch(_init_projection_decoupled, len(current), [
 +                    (proposed, wp.vec3), origin_arg, self._disp_wp,
@@ -1456,7 +2546,7 @@ index 3ce03c7..97b4abc 100644
                  nf = len(self._faces_i32) if vt_n else 0
                  ne = len(self._edges_i32) if ee_n else 0
                  fb_wp = self._face_bounds_wp if vt_n else self._empty_bounds_wp
-@@ -243,18 +759,228 @@ class DAT:
+@@ -243,18 +1776,228 @@ class DAT:
                  max_threads = self.launcher.max_blocks * 256
                  if vt_n:
                      stride = min(vt_n, max_threads) if max_threads else vt_n
@@ -1690,10 +2780,16 @@ index 3ce03c7..97b4abc 100644
 +                self.radius * (1 - 1e-6), (positions, wp.vec3), refresh])
 +        return Projection(positions, refresh)
 diff --git a/nedo/collision/joint.py b/nedo/collision/joint.py
-index 3445e58..4a1e58b 100644
+index 3445e58..2362a6f 100644
 --- a/nedo/collision/joint.py
 +++ b/nedo/collision/joint.py
-@@ -4,6 +4,7 @@ import torch
+@@ -1,9 +1,13 @@
+ from dataclasses import dataclass, replace
+ 
++import numpy as np
++from scipy.sparse import csr_matrix
++from scipy.sparse.csgraph import shortest_path
+ import torch
  
  from ..state import ContactPairs, ContactSnapshot
  from ..warp_utils import KernelLauncher, from_torch
@@ -1701,7 +2797,7 @@ index 3445e58..4a1e58b 100644
  from .dat import DAT
  from .hash import Detector, query_bipartite
  from .topology import contact_filter_keys, mesh_topology
-@@ -15,6 +16,14 @@ class JointBodyConfig:
+@@ -15,6 +19,15 @@ class JointBodyConfig:
      self_contact: bool = False
      pair_contact_stiffness: float = 0.0
      pair_contact_radius: float | None = None
@@ -1713,10 +2809,11 @@ index 3445e58..4a1e58b 100644
 +    body_relax_passes: int = 48
 +    max_local_body_step: float = 0.0
 +    max_substeps: int = 4
++    dat_mode: str | None = None
  
  
  @dataclass(frozen=True)
-@@ -50,7 +59,31 @@ class BodyDAT:
+@@ -50,7 +63,81 @@ class BodyDAT:
          self.surface_vertices = torch.cat((torch.ones(self.nv, dtype=torch.bool, device=body.device),
                                             self.body_surface))
  
@@ -1740,15 +2837,80 @@ index 3445e58..4a1e58b 100644
 +            self.comoving_anchor_indices = self.body_surface.nonzero().flatten()
 +
          body_edges, _, _ = mesh_topology(body_faces)
++        # Bridge attached human sub-components (e.g. hair, eyeballs, fingers) to the main body
++        # and compute exact body graph diameter so _relax_body_lag_edges covers every hop without tearing.
++        bridge_edges = []
++        if len(comp_vert_sets) > 1 and len(self.comoving_anchor_indices) > 0:
++            main_ids = self.comoving_anchor_indices
++            main_pts = body[main_ids]
++            for vs in comp_vert_sets:
++                if len(vs) == len(main_ids) and torch.equal(vs, main_ids):
++                    continue
++                pts_c = body[vs]
++                ext_c = float((pts_c.max(dim=0).values - pts_c.min(dim=0).values).max().item())
++                if ext_c > 1.2:
++                    continue  # Exclude large static environment colliders (e.g. floor)
++                # Sample up to 8 evenly-spaced vertices of the sub-component and bridge close ones (<5 cm).
++                step = max(len(vs) // 8, 1)
++                sample = vs[::step][:8]
++                dmat = torch.cdist(body[sample], main_pts)
++                min_d, min_j = dmat.min(dim=1)
++                if float(min_d.min().item()) < 0.05:
++                    for k_s in range(len(sample)):
++                        d_ks = float(min_d[k_s].item())
++                        if 0.002 <= d_ks < 0.08:
++                            u = int(sample[k_s].item())
++                            v = int(main_ids[min_j[k_s]].item())
++                            bridge_edges.append((u, v) if u < v else (v, u))
++        if bridge_edges:
++            be_extra = torch.tensor(bridge_edges, dtype=body_edges.dtype, device=body_edges.device)
++            relax_edges = torch.cat((body_edges, be_extra), dim=0)
++        else:
++            relax_edges = body_edges
++
++        body_diam = 0
++        if len(relax_edges) > 0:
++            re_np = relax_edges.detach().cpu().numpy()
++            rows = np.concatenate((re_np[:, 0], re_np[:, 1]))
++            cols = np.concatenate((re_np[:, 1], re_np[:, 0]))
++            g = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(len(body), len(body)))
++            start_v = int(self.comoving_anchor_indices[0].item()) if len(self.comoving_anchor_indices) else int(re_np[0, 0])
++            d1 = shortest_path(g, directed=False, indices=start_v, unweighted=True)
++            fin1 = np.isfinite(d1)
++            if fin1.any():
++                far1 = int(np.argmax(np.where(fin1, d1, -1.0)))
++                d2 = shortest_path(g, directed=False, indices=far1, unweighted=True)
++                fin2 = np.isfinite(d2)
++                if fin2.any():
++                    body_diam = int(np.max(d2[fin2]))
++        self.body_graph_diameter = body_diam
++        self._effective_relax_passes = max(int(config.body_relax_passes), int(1.5 * body_diam) + 12)
 +        self._body_edges_i32 = body_edges.to(torch.int32).contiguous()
-+        self._body_edges_wp = from_torch(self._body_edges_i32)
++        self._relax_edges_i32 = relax_edges.to(torch.int32).contiguous()
++        self._relax_edges_wp = from_torch(self._relax_edges_i32)
++        self.last_refreshed = False
 +        self._safe_frac = torch.ones(len(body), dtype=torch.float32, device=body.device)
 +        self._ball_budget = torch.ones(len(body), dtype=torch.float32, device=body.device)
 +        self._body_lag = torch.zeros(len(body), dtype=torch.float32, device=body.device)
          faces = torch.cat((cloth.faces, body_faces + self.nv))
          edges = torch.cat((cloth.edges, body_edges + self.nv))
          rest = torch.cat((cloth.rest, body))
-@@ -176,6 +209,12 @@ class BodyDAT:
+@@ -66,7 +153,13 @@ class BodyDAT:
+ 
+         det_model = self._build_detector_mesh(cloth, body, body_faces, body_edges, solver_config.filter_rings)
+         self.detector = Detector(det_model, self.solver_config)
+-        self.dat = DAT(self.model, query_radius=solver_config.query_radius, gamma=solver_config.dat_gamma)
++        self.dat_mode = config.dat_mode if config.dat_mode is not None else solver_config.dat_mode
++        self.dat = DAT(
++            self.model,
++            query_radius=solver_config.query_radius,
++            gamma=solver_config.dat_gamma,
++            mode=self.dat_mode,
++        )
+         self.faces_wp = from_torch(self.model.faces_i32)
+         self.edges_wp = from_torch(self.model.edges_i32)
+         self.pressure_launcher = KernelLauncher()
+@@ -176,6 +269,12 @@ class BodyDAT:
          cross_vt = (pairs.vertex_ids >= self.nv) & (pairs.face_ids < self.nf)
          cross_ee = (pairs.edge_a < self.ne) & (pairs.edge_b >= self.ne)
          self.cross_pairs = pairs.select(cross_vt, cross_ee)
@@ -1761,7 +2923,7 @@ index 3445e58..4a1e58b 100644
          self.updates = 0
          self.detections += 1
  
-@@ -186,9 +225,74 @@ class BodyDAT:
+@@ -186,9 +285,79 @@ class BodyDAT:
          if self.snapshot is None or (self.config.refresh_interval is not None
                                        and self.updates >= self.config.refresh_interval):
              self.detect(current)
@@ -1776,15 +2938,18 @@ index 3445e58..4a1e58b 100644
 +                current,
 +                decoupled_sliding=self.config.decoupled_sliding,
 +                tangent_keep=self.config.tangent_keep,
++                mode=self.dat_mode,
 +            )
 +            cur_after_cloth = res1.positions
 +            self.updates += 1
-+            if int(res1.needs_refresh[0].item()):
++            ref1 = bool(int(res1.needs_refresh[0].item()))
++            if ref1:
 +                self.detect(cur_after_cloth)
 +
 +            # Stage 2: Non-tearing component-uniform body advancement against the already-cleared cloth.
 +            if body_proposal is body:
 +                self.last_body_moved = False
++                self.last_refreshed = ref1
 +                return cur_after_cloth[:self.nv], cur_after_cloth[self.nv:]
 +
 +            if self.config.body_strain_limit <= 0.0:
@@ -1806,21 +2971,22 @@ index 3445e58..4a1e58b 100644
 +                    cur_after_cloth,
 +                    self.nv,
 +                    self._body_comp_id_wp,
-+                    self._body_edges_wp,
-+                    len(self._body_edges_i32),
++                    self._relax_edges_wp,
++                    len(self._relax_edges_i32),
 +                    self._comp_alpha,
 +                    self._comp_ball_alpha,
 +                    self._safe_frac,
 +                    self._ball_budget,
 +                    self._body_lag,
 +                    strain_limit=self.config.body_strain_limit,
-+                    relax_passes=self.config.body_relax_passes,
++                    relax_passes=self._effective_relax_passes,
 +                )
 +            positions = res2.positions
 +            refresh, moved = res2.needs_refresh.tolist()
 +            if refresh:
 +                self.detect(positions)
 +            self.last_body_moved = bool(moved)
++            self.last_refreshed = bool(ref1 or refresh)
 +            return positions[:self.nv], positions[self.nv:]
 +
          proposal = torch.cat((cloth_proposal, body_proposal), out=self._proposal_buf)
@@ -1833,10 +2999,344 @@ index 3445e58..4a1e58b 100644
 +            track_moved_from=track_from,
 +            decoupled_sliding=self.config.decoupled_sliding,
 +            tangent_keep=self.config.tangent_keep,
++            mode=self.dat_mode,
 +        )
          positions = result.positions
          self.updates += 1
          if self.has_unused_vertices:
+@@ -200,4 +369,5 @@ class BodyDAT:
+         if refresh:
+             self.detect(positions)
+         self.last_body_moved = bool(moved)
++        self.last_refreshed = bool(refresh)
+         return positions[:self.nv], positions[self.nv:]
+diff --git a/nedo/collision/topology.py b/nedo/collision/topology.py
+index 89d726b..8246993 100644
+--- a/nedo/collision/topology.py
++++ b/nedo/collision/topology.py
+@@ -11,12 +11,12 @@ def _pair_tensor(items, device) -> torch.Tensor:
+     return torch.tensor(items, dtype=torch.long, device=device).reshape(-1, 2)
+ 
+ 
+-def mesh_topology(faces: torch.Tensor):
++def mesh_topology(faces: torch.Tensor, *, allow_nonmanifold: bool = False):
+     adjacent = defaultdict(list)
+     for face_id, (a, b, c) in enumerate(faces.detach().cpu().tolist()):
+         for first, second in ((a, b), (b, c), (c, a)):
+             adjacent[tuple(sorted((first, second)))].append(face_id)
+-    if any(len(pair) > 2 for pair in adjacent.values()):
++    if (not allow_nonmanifold) and any(len(pair) > 2 for pair in adjacent.values()):
+         raise ValueError("cloth edges must belong to at most two triangles")
+     hinges = [(edge, pair) for edge, pair in adjacent.items() if len(pair) == 2]
+     edges = _pair_tensor(sorted(adjacent), faces.device)
+@@ -118,3 +118,286 @@ def morton_mesh_permutation(rest: torch.Tensor, faces: torch.Tensor):
+     inv_perm[perm] = torch.arange(len(perm), device=rest.device)
+     face_order = torch.argsort(inv_perm[faces].amin(1))
+     return perm, inv_perm, face_order
++
++
++def weld_stitched_cloth(
++    rest: torch.Tensor,
++    positions: torch.Tensor,
++    velocity: torch.Tensor,
++    faces: torch.Tensor,
++    stitch_indices: torch.Tensor,
++    stitch_ratios: torch.Tensor,
++    *,
++    attachment_ids: torch.Tensor | None = None,
++    pin_mask: torch.Tensor | None = None,
++    components: np.ndarray | None = None,
++):
++    """Topologically weld zero-rest-length panel stitches into a conforming manifold mesh.
++
++    1) Conformally splits host triangles along T-junction stitch edges (0 < r < 1), preserving exact
++       2D flat-pattern rest triangle corners.
++    2) Manifold-safely welds 1-to-1 matched seam vertices so DAT protects seams without filter blind spots.
++    Returns a dict with welded tensors (including exact per-face `rest_triangles`) and any non-manifold
++    residual stitches (empty when all seams weld cleanly).
++    """
++    device = positions.device
++    dtype = positions.dtype
++    rest_np = rest.detach().cpu().numpy().astype(np.float64)
++    pos_np = positions.detach().cpu().numpy().astype(np.float64)
++    vel_np = velocity.detach().cpu().numpy().astype(np.float64)
++    faces_list = [tuple(int(x) for x in tri) for tri in faces.detach().cpu().tolist()]
++    si_np = stitch_indices.detach().cpu().numpy()
++    sr_np = stitch_ratios.detach().cpu().numpy().astype(np.float64)
++    pin_list = pin_mask.detach().cpu().tolist() if pin_mask is not None else [False] * len(pos_np)
++    comp_list = components.tolist() if components is not None else [0] * len(pos_np)
++
++    rest_list = [rest_np[k].copy() for k in range(len(rest_np))]
++    pos_list = [pos_np[k].copy() for k in range(len(pos_np))]
++    vel_list = [vel_np[k].copy() for k in range(len(vel_np))]
++
++    # Step 1: Conformally split host edges carrying T-junction stitches (0 < r < 1).
++    edge_splits = defaultdict(list)  # (u, v) with u < v -> list of (t in (0,1), src_vert, stitch_row)
++    endpoint_pairs = []  # (u, v, stitch_row)
++    for row_idx in range(len(si_np)):
++        vi, vj, vk = int(si_np[row_idx, 0]), int(si_np[row_idx, 1]), int(si_np[row_idx, 2])
++        r = float(sr_np[row_idx])
++        if r <= 1.0e-6:
++            endpoint_pairs.append((vi, vj, row_idx))
++        elif r >= 1.0 - 1.0e-6:
++            endpoint_pairs.append((vi, vk, row_idx))
++        else:
++            if vj < vk:
++                edge_splits[(vj, vk)].append((r, vi, row_idx))
++            else:
++                edge_splits[(vk, vj)].append((1.0 - r, vi, row_idx))
++
++    # Materialize split vertices along each host edge (u, v), deduplicating near-identical t.
++    edge_chain = {}  # (u, v) -> list of vertex IDs [u, s_1, s_2, ..., v]
++    for (u, v), items in edge_splits.items():
++        items.sort(key=lambda x: x[0])
++        chain_ids = [u]
++        last_t = 0.0
++        for t, vi, row_idx in items:
++            if len(chain_ids) > 1 and abs(t - last_t) < 1.0e-4:
++                s_id = chain_ids[-1]
++            else:
++                s_id = len(pos_list)
++                rest_list.append((1.0 - t) * rest_list[u] + t * rest_list[v])
++                pos_list.append((1.0 - t) * pos_list[u] + t * pos_list[v])
++                vel_list.append((1.0 - t) * vel_list[u] + t * vel_list[v])
++                pin_list.append(bool(pin_list[u] and pin_list[v]))
++                comp_list.append(comp_list[u])
++                chain_ids.append(s_id)
++                last_t = t
++            endpoint_pairs.append((vi, s_id, row_idx))
++        chain_ids.append(v)
++        edge_chain[(u, v)] = chain_ids
++
++    # Split triangles incident to any subdivided host edge (recursively if a triangle has >1 split edge).
++    split_faces = []
++    work = list(faces_list)
++    while work:
++        a, b, c = work.pop()
++        hit = None
++        for idx, (e0, e1, opp) in enumerate(((a, b, c), (b, c, a), (c, a, b))):
++            key = (e0, e1) if e0 < e1 else (e1, e0)
++            if key in edge_chain:
++                chain_ids = edge_chain[key] if e0 < e1 else list(reversed(edge_chain[key]))
++                hit = (chain_ids, opp)
++                break
++        if hit is None:
++            split_faces.append((a, b, c))
++        else:
++            chain_ids, opp = hit
++            for k in range(len(chain_ids) - 1):
++                work.append((chain_ids[k], chain_ids[k + 1], opp))
++
++    # Preserve exact unwelded 2D pattern rest triangle corners BEFORE topological vertex welding!
++    rest_arr = np.asarray(rest_list, dtype=np.float64)
++    pos_arr = np.asarray(pos_list, dtype=np.float64)
++    vel_arr = np.asarray(vel_list, dtype=np.float64)
++    rest_tris_np = np.asarray([[rest_arr[a], rest_arr[b], rest_arr[c]] for a, b, c in split_faces], dtype=np.float32)
++
++    # Step 2: Conformal Union-Find welding of all matched 1-to-1 seam pairs (supports 3-panel T-seams!).
++    # Only skip a merge if it would collapse a triangle to degenerate (a==b / b==c / c==a).
++    nv_ext = len(pos_list)
++    parent = list(range(nv_ext))
++
++    def find(x):
++        while parent[x] != x:
++            parent[x] = parent[parent[x]]
++            x = parent[x]
++        return x
++
++    v_faces = defaultdict(set)
++    for fi, (a, b, c) in enumerate(split_faces):
++        v_faces[a].add(fi)
++        v_faces[b].add(fi)
++        v_faces[c].add(fi)
++
++    residual_rows = []
++    for u, v, row_idx in endpoint_pairs:
++        ru, rv = find(u), find(v)
++        if ru == rv:
++            continue
++        ok = True
++        for fi in v_faces[rv]:
++            a, b, c = split_faces[fi]
++            na = ru if find(a) == rv else find(a)
++            nb = ru if find(b) == rv else find(b)
++            nc = ru if find(c) == rv else find(c)
++            if na == nb or nb == nc or nc == na:
++                ok = False
++                break
++        if ok:
++            parent[rv] = ru
++            v_faces[ru].update(v_faces[rv])
++            v_faces[rv].clear()
++        else:
++            residual_rows.append(row_idx)
++
++    # Compact welded vertex IDs [0 .. nv_new - 1].
++    groups = defaultdict(list)
++    for k in range(nv_ext):
++        groups[find(k)].append(k)
++    root_to_new = {r: idx for idx, r in enumerate(sorted(groups))}
++    old_to_new = np.array([root_to_new[find(k)] for k in range(nv_ext)], dtype=np.int64)
++    nv_new = len(root_to_new)
++
++    new_pos = np.zeros((nv_new, 3), dtype=np.float32)
++    new_vel = np.zeros((nv_new, 3), dtype=np.float32)
++    new_pin = np.zeros(nv_new, dtype=bool)
++    new_comp = np.zeros(nv_new, dtype=np.int64)
++    welded_nids = []
++    for r, members in groups.items():
++        nid = root_to_new[r]
++        new_pos[nid] = pos_arr[members].mean(axis=0).astype(np.float32)
++        new_vel[nid] = vel_arr[members].mean(axis=0).astype(np.float32)
++        new_pin[nid] = any(pin_list[m] for m in members)
++        new_comp[nid] = comp_list[members[0]]
++        if len(members) > 1:
++            welded_nids.append((nid, members))
++
++    new_faces = np.array(
++        [[old_to_new[a], old_to_new[b], old_to_new[c]] for a, b, c in split_faces],
++        dtype=np.int64,
++    )
++
++    # Local intersection-free snap for welded seam vertices: if moving a seam vertex by ~0.3mm to
++    # the midpoint creates a local triangle overlap, snap it to the intersection-free member position.
++    if welded_nids:
++        def _seg_tri(p0, p1, a, b, c, eps=1.0e-5):
++            d = p1 - p0
++            e1 = b - a
++            e2 = c - a
++            h = np.cross(d, e2)
++            det = float(np.dot(e1, h))
++            if abs(det) < 1.0e-12:
++                return False
++            inv = 1.0 / det
++            s = p0 - a
++            u = float(np.dot(s, h)) * inv
++            if u < eps or u > 1.0 - eps:
++                return False
++            q = np.cross(s, e1)
++            v = float(np.dot(d, q)) * inv
++            if v < eps or u + v > 1.0 - eps:
++                return False
++            t = float(np.dot(e2, q)) * inv
++            return eps < t < 1.0 - eps
++
++        def _tri_pair_hits(fi, fj):
++            fa, fb = new_faces[fi], new_faces[fj]
++            sh = set(fa.tolist()).intersection(fb.tolist())
++            if len(sh) >= 2:
++                return False
++            a0, a1, a2 = new_pos[fa]
++            b0, b1, b2 = new_pos[fb]
++            if len(sh) == 0:
++                for u, v in ((a0, a1), (a1, a2), (a2, a0)):
++                    if _seg_tri(u, v, b0, b1, b2):
++                        return True
++                for u, v in ((b0, b1), (b1, b2), (b2, b0)):
++                    if _seg_tri(u, v, a0, a1, a2):
++                        return True
++                return False
++            sv = next(iter(sh))
++            oa = [new_pos[x] for x in fa if x != sv]
++            ob = [new_pos[x] for x in fb if x != sv]
++            return _seg_tri(oa[0], oa[1], b0, b1, b2) or _seg_tri(ob[0], ob[1], a0, a1, a2)
++
++        f_lo = new_pos[new_faces].min(axis=1) - 1.0e-4
++        f_hi = new_pos[new_faces].max(axis=1) + 1.0e-4
++        v_inc = defaultdict(list)
++        for fi, (a, b, c) in enumerate(new_faces):
++            v_inc[int(a)].append(fi)
++            v_inc[int(b)].append(fi)
++            v_inc[int(c)].append(fi)
++
++        for nid, members in welded_nids:
++            inc = v_inc[nid]
++            if not inc:
++                continue
++            lo = f_lo[inc].min(axis=0)
++            hi = f_hi[inc].max(axis=0)
++            cand = np.where(((f_hi >= lo) & (f_lo <= hi)).all(axis=1))[0]
++            def _count_hits():
++                hits = 0
++                for fi in inc:
++                    for fj in cand:
++                        fj = int(fj)
++                        if fj != fi and _tri_pair_hits(fi, fj):
++                            hits += 1
++                return hits
++            base_hits = _count_hits()
++            if base_hits > 0:
++                best_p = new_pos[nid].copy()
++                best_h = base_hits
++                # Try each original member coordinate and midpoint interpolations.
++                cands_p = [pos_arr[m].astype(np.float32) for m in members]
++                for a_w in (0.25, 0.75):
++                    cands_p.append(((1.0 - a_w) * pos_arr[members[0]] + a_w * pos_arr[members[-1]]).astype(np.float32))
++                for cp in cands_p:
++                    new_pos[nid] = cp
++                    h = _count_hits()
++                    if h < best_h:
++                        best_h = h
++                        best_p = cp.copy()
++                        if best_h == 0:
++                            break
++                new_pos[nid] = best_p
++                for fi in inc:
++                    tri_p = new_pos[new_faces[fi]]
++                    f_lo[fi] = tri_p.min(axis=0) - 1.0e-4
++                    f_hi[fi] = tri_p.max(axis=0) + 1.0e-4
++    new_att = (
++        torch.as_tensor(old_to_new[attachment_ids.detach().cpu().numpy()], dtype=torch.long, device=device)
++        if attachment_ids is not None and attachment_ids.numel() > 0
++        else torch.empty(0, dtype=torch.long, device=device)
++    )
++    if residual_rows:
++        res_si = np.array(
++            [[old_to_new[int(si_np[r, 0])], old_to_new[int(si_np[r, 1])], old_to_new[int(si_np[r, 2])]]
++             for r in residual_rows],
++            dtype=np.int64,
++        )
++        res_sr = sr_np[residual_rows].astype(np.float32)
++    else:
++        res_si = np.zeros((0, 3), dtype=np.int64)
++        res_sr = np.zeros((0,), dtype=np.float32)
++
++    return {
++        "rest": torch.as_tensor(new_pos, dtype=dtype, device=device),
++        "positions": torch.as_tensor(new_pos, dtype=dtype, device=device),
++        "velocity": torch.as_tensor(new_vel, dtype=dtype, device=device),
++        "faces": torch.as_tensor(new_faces, dtype=torch.long, device=device),
++        "rest_triangles": torch.as_tensor(rest_tris_np, dtype=dtype, device=device),
++        "pin_mask": torch.as_tensor(new_pin, dtype=torch.bool, device=device) if pin_mask is not None else None,
++        "components": new_comp,
++        "attachment_ids": new_att,
++        "stitch_indices": torch.as_tensor(res_si, dtype=torch.long, device=device),
++        "stitch_ratios": torch.as_tensor(res_sr, dtype=dtype, device=device),
++        "welded_count": len(si_np) - len(residual_rows),
++        "residual_count": len(residual_rows),
++        "split_face_count": len(split_faces) - len(faces_list),
++    }
+diff --git a/nedo/config.py b/nedo/config.py
+index f1a5fdb..194fab3 100644
+--- a/nedo/config.py
++++ b/nedo/config.py
+@@ -57,6 +57,7 @@ class SolverConfig:
+     cuda_graph: bool = True
+     reuse_contacts: bool = False
+     dat: bool = False
++    dat_mode: str = "iso_dat"
+     query_radius: float = 0.02
+     dat_gamma: float = 0.85
+     initialization: str = "adaptive"
+@@ -71,6 +72,8 @@ class SolverConfig:
+     def __post_init__(self):
+         if self.initialization not in ("inertial", "adaptive", "gravity"):
+             raise ValueError(f"Unknown initialization mode: {self.initialization!r}")
++        if self.dat_mode not in ("iso_dat", "iso_ogc", "aniso_polydat"):
++            raise ValueError(f"Unknown dat_mode: {self.dat_mode!r}")
+         if self.grid_row_reserve is not None:
+             object.__setattr__(self, "grid_row_reserve", tuple(self.grid_row_reserve))
+         if self.graph_pair_reserve is not None:
 diff --git a/nedo/energy/kernels.py b/nedo/energy/kernels.py
 index 468fd97..37a0a47 100644
 --- a/nedo/energy/kernels.py
@@ -2448,6 +3948,92 @@ index 468fd97..37a0a47 100644
  @wp.struct
  class EnergyTrajectory:
      count: int
+diff --git a/nedo/model.py b/nedo/model.py
+index 72de7df..671481e 100644
+--- a/nedo/model.py
++++ b/nedo/model.py
+@@ -39,10 +39,11 @@ class Model:
+ class ModelBuilder:
+     """Precompute cloth rest geometry, topology, and collision filters for reusable Model builds."""
+ 
+-    def __init__(self, rest, faces, *, pinned=None, stitches=None):
++    def __init__(self, rest, faces, *, pinned=None, stitches=None, rest_triangles=None):
+         self.rest = rest
+         self.faces = faces
+         self.pinned = pinned
++        self.rest_triangles = rest_triangles
+         has_stitches = stitches is not None and stitches[0].numel() > 0
+         self._stitches = tuple(t.detach().clone() for t in stitches) if has_stitches else None
+         self._geometry = None
+@@ -74,7 +75,10 @@ class ModelBuilder:
+     def _build_geometry(self):
+         rest = self.rest.detach().clone()
+         faces = self.faces.to(device=rest.device, dtype=torch.long).clone()
+-        triangles = rest[faces]
++        if self.rest_triangles is not None:
++            triangles = self.rest_triangles.to(device=rest.device, dtype=rest.dtype).detach().clone()
++        else:
++            triangles = rest[faces]
+         first = triangles[:, 1] - triangles[:, 0]
+         second = triangles[:, 2] - triangles[:, 0]
+         cross = torch.cross(first, second, dim=-1)
+@@ -90,13 +94,45 @@ class ModelBuilder:
+         for corner in range(3):
+             vertex_area.index_add_(0, faces[:, corner], area / 3)
+ 
+-        edges, face_pairs, shared_edges = mesh_topology(faces)
++        edges, face_pairs, shared_edges = mesh_topology(faces, allow_nonmanifold=self.rest_triangles is not None)
+         hinge_faces = faces[face_pairs]
+         opposite = hinge_faces[
+             (hinge_faces != shared_edges[:, None, :1]) & (hinge_faces != shared_edges[:, None, 1:])
+         ].reshape(-1, 2)
+         bending_indices = torch.cat((opposite, shared_edges), dim=-1)
+-        hinge_length = (rest[shared_edges[:, 1]] - rest[shared_edges[:, 0]]).norm(dim=-1)
++
++        if self.rest_triangles is not None:
++            # Compute exact 2D-pattern rest edge lengths by averaging incident triangle corner-edge lengths.
++            edge_len_sum = {}
++            edge_len_cnt = {}
++            f_cpu = faces.detach().cpu().numpy()
++            t_cpu = triangles.detach().cpu().numpy()
++            for fi in range(len(f_cpu)):
++                a, b, c = int(f_cpu[fi, 0]), int(f_cpu[fi, 1]), int(f_cpu[fi, 2])
++                pa, pb, pc = t_cpu[fi, 0], t_cpu[fi, 1], t_cpu[fi, 2]
++                for (u, v), length in (
++                    ((a, b), float(((pb - pa) ** 2).sum() ** 0.5)),
++                    ((b, c), float(((pc - pb) ** 2).sum() ** 0.5)),
++                    ((c, a), float(((pa - pc) ** 2).sum() ** 0.5)),
++                ):
++                    key = (u, v) if u < v else (v, u)
++                    edge_len_sum[key] = edge_len_sum.get(key, 0.0) + length
++                    edge_len_cnt[key] = edge_len_cnt.get(key, 0) + 1
++            e_cpu = edges.detach().cpu().numpy()
++            rest_edge_length = torch.tensor(
++                [edge_len_sum[(int(u), int(v))] / edge_len_cnt[(int(u), int(v))] for u, v in e_cpu],
++                device=rest.device,
++                dtype=rest.dtype,
++            )
++            se_cpu = shared_edges.detach().cpu().numpy()
++            hinge_length = torch.tensor(
++                [edge_len_sum[(int(u), int(v))] / edge_len_cnt[(int(u), int(v))] for u, v in se_cpu],
++                device=rest.device,
++                dtype=rest.dtype,
++            )
++        else:
++            hinge_length = (rest[shared_edges[:, 1]] - rest[shared_edges[:, 0]]).norm(dim=-1)
++            rest_edge_length = (rest[edges[:, 1]] - rest[edges[:, 0]]).norm(dim=-1)
+ 
+         if self.pinned is None:
+             pinned = torch.zeros(len(rest), dtype=torch.bool, device=rest.device)
+@@ -110,7 +146,7 @@ class ModelBuilder:
+             "bending_indices": bending_indices,
+             "dm_inverse": torch.linalg.inv(dm),
+             "face_area": area,
+-            "rest_edge_length": (rest[edges[:, 1]] - rest[edges[:, 0]]).norm(dim=-1),
++            "rest_edge_length": rest_edge_length,
+             "pinned": pinned,
+         }
+         return geometry, vertex_area, hinge_length
 diff --git a/nedo/nn/fused.py b/nedo/nn/fused.py
 index 5d7bea6..e94460e 100644
 --- a/nedo/nn/fused.py
@@ -2927,7 +4513,7 @@ index b01a85d..8b0dd8a 100644
  
      def encode(self, features: torch.Tensor, graph: MeshGraph) -> tuple[torch.Tensor, torch.Tensor]:
 diff --git a/nedo/solver/joint_body.py b/nedo/solver/joint_body.py
-index 7c73959..ec08475 100644
+index 7c73959..ee45a2b 100644
 --- a/nedo/solver/joint_body.py
 +++ b/nedo/solver/joint_body.py
 @@ -1,8 +1,11 @@
@@ -2955,7 +4541,7 @@ index 7c73959..ec08475 100644
          self.metrics = {}
  
      def _contact(self, state, frame_body, *, refit=True):
-@@ -57,18 +65,82 @@ class JointBody:
+@@ -57,19 +65,98 @@ class JointBody:
  
      @torch.no_grad()
      def step(self, state, control, *, compute_energy=True):
@@ -2963,17 +4549,24 @@ index 7c73959..ec08475 100644
 +        if max_step > 0.0 and self.config.max_substeps > 1:
 +            b0 = control.body_current
 +            b1 = control.body_next
++            dt = float(self.solver.model.config.dt)
 +            if self._frame_origin is not None:
 +                idx = self.joint.comoving_anchor_indices
 +                c0 = b0[idx].mean(dim=0)
 +                c1 = b1[idx].mean(dim=0)
 +                diff = (b1 - c1) - (b0 - c0)
++                c_vel = (c1 - c0) / max(dt, 1.0e-9)
++                rel_cloth_disp = float(((state.velocity - c_vel) * dt).norm(dim=-1).max().item()) if len(state.velocity) else 0.0
 +            else:
 +                diff = b1 - b0
++                rel_cloth_disp = float((state.velocity * dt).norm(dim=-1).max().item()) if len(state.velocity) else 0.0
 +            if self.joint.has_unused_vertices:
 +                diff = diff[self.joint.body_surface]
 +            local_disp = float(diff.norm(dim=-1).max().item()) if len(diff) else 0.0
-+            n_sub = min(int(math.ceil(local_disp / max_step)), int(self.config.max_substeps))
++            # Trigger CFL substeps for BOTH fast local body motion AND violent relative braking impulses
++            # (e.g. -20g stop where body pose barely changes in comoving frame but cloth inertia surges).
++            eff_disp = max(local_disp, 0.8 * rel_cloth_disp)
++            n_sub = min(int(math.ceil(eff_disp / max_step)), int(self.config.max_substeps))
 +            if n_sub > 1:
 +                return self._step_subdivided(state, control, n_sub, compute_energy=compute_energy)
 +        return self._step_single(state, control, compute_energy=compute_energy)
@@ -3040,10 +4633,20 @@ index 7c73959..ec08475 100644
 -        if state.previous_velocity is None:
 -            state.previous_velocity = state.velocity.clone()
 -        state.inertial, init_target = solver.predict(state, control)
-         state.candidate, self.positions = self.joint.project(state.positions, frame_body, init_target, frame_body)
+-        state.candidate, self.positions = self.joint.project(state.positions, frame_body, init_target, frame_body)
++        # Bounded multi-refresh initial projection (mirrors Solver.prepare) so large inertial steps
++        # are not prematurely truncated at the single broad-phase safe ball radius.
++        cand = state.positions
++        b_cur = frame_body
++        for _ in range(8):
++            cand, b_cur = self.joint.project(cand, b_cur, init_target, b_cur)
++            if not self.joint.last_refreshed:
++                break
++        state.candidate, self.positions = cand, b_cur
          state.collision_snapshot = self.joint.cloth_snapshot
          state.iteration = 0
-@@ -86,8 +158,14 @@ class JointBody:
+         if state.history is None:
+@@ -86,8 +173,14 @@ class JointBody:
                  combined = self.joint.pack(candidate, self.positions)
                  self._pressure(candidate, previous, gradient=True, current=combined, out=inputs["gradient"][0])
              update, history = network(**inputs)
@@ -3059,7 +4662,7 @@ index 7c73959..ec08475 100644
              )
              body_dirty = self.joint.last_body_moved
              state.collision_snapshot = self.joint.cloth_snapshot
-@@ -113,5 +191,15 @@ class JointBody:
+@@ -113,5 +206,15 @@ class JointBody:
              )
              if self.config.pair_contact_stiffness:
                  terms["pair_contact"] = self._pressure(state.candidate, previous, gradient=False)
@@ -3076,3 +4679,670 @@ index 7c73959..ec08475 100644
 +        else:
 +            solver.finish(state)
          return scalar_terms(terms) if compute_energy else {}
+diff --git a/nedo/solver/solver.py b/nedo/solver/solver.py
+index e0353bb..08ac7f6 100644
+--- a/nedo/solver/solver.py
++++ b/nedo/solver/solver.py
+@@ -77,7 +77,12 @@ class Solver:
+ 
+         self.inference_network()
+         if self.config.dat:
+-            self.dat = DAT(model, query_radius=self.config.query_radius, gamma=self.config.dat_gamma)
++            self.dat = DAT(
++                model,
++                query_radius=self.config.query_radius,
++                gamma=self.config.dat_gamma,
++                mode=self.config.dat_mode,
++            )
+         else:
+             self.dat = None
+ 
+diff --git a/prepare_local_examples.py b/prepare_local_examples.py
+new file mode 100644
+index 0000000..f90ef79
+--- /dev/null
++++ b/prepare_local_examples.py
+@@ -0,0 +1,241 @@
++"""生成官方示例加载器所需的本地程序化网格，不修改任何求解器或配置。"""
++
++import argparse
++import json
++from pathlib import Path
++
++import numpy as np
++from scipy.ndimage import label
++from scipy.spatial import Delaunay
++from scipy.spatial.transform import Rotation
++import trimesh
++import yaml
++
++
++ROOT = Path(__file__).resolve().parent
++CONFIGS = ROOT / "examples" / "configs"
++ASSET_CONFIGS = ("squishy-ball", "twist", "teapot-flat", "teapot-random")
++
++
++def asset_paths():
++    # 与 infer.load_plan_and_scene / examples.scenes 完全一致：相对配置文件目录解析。
++    return {
++        case: (CONFIGS / yaml.safe_load((CONFIGS / f"{case}.yaml").read_text())["sequence"]).resolve()
++        for case in ASSET_CONFIGS
++    }
++
++
++def tet_geometry(vertices, tets):
++    points = vertices[tets]
++    volumes = np.linalg.det(points[:, 1:] - points[:, :1]) / 6.0
++    edge_squared = sum(
++        np.square(points[:, a] - points[:, b]).sum(1)
++        for a in range(4) for b in range(a)
++    )
++    # 等边四面体的平均比质量为 1；退化单元趋于 0。
++    quality = 12.0 * np.cbrt(3.0 * np.abs(volumes)) ** 2 / edge_squared
++    return volumes, quality
++
++
++def positive_tets(vertices, tets):
++    tets = np.asarray(tets, dtype=np.int64).copy()
++    volumes, _ = tet_geometry(vertices, tets)
++    flip = volumes < 0
++    tets[flip] = tets[flip][:, [0, 2, 1, 3]]
++    return tets
++
++
++def boundary_faces(tets):
++    faces = tets[:, [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]]].reshape(-1, 3)
++    _, first, count = np.unique(np.sort(faces, axis=1), axis=0, return_index=True, return_counts=True)
++    if np.any(count > 2):
++        raise ValueError("体网格含非流形面")
++    return faces[first[count == 1]]
++
++
++def validate_tets(vertices, tets):
++    if vertices.ndim != 2 or vertices.shape[1] != 3 or not np.isfinite(vertices).all():
++        raise ValueError("顶点格式错误或存在非有限坐标")
++    if tets.ndim != 2 or tets.shape[1] != 4 or not np.issubdtype(tets.dtype, np.integer):
++        raise ValueError("四面体索引格式错误")
++    if not len(tets) or tets.min() < 0 or tets.max() >= len(vertices):
++        raise ValueError("四面体索引越界或网格为空")
++    volumes, quality = tet_geometry(vertices, tets)
++    # 官方加载器使用 float32；同时验证实际进入模型的坐标不会发生翻转。
++    float_volumes, _ = tet_geometry(vertices.astype(np.float32).astype(np.float64), tets)
++    if min(volumes.min(), float_volumes.min()) <= 0:
++        raise ValueError("静止四面体必须具有严格正体积")
++    if len(np.unique(tets)) != len(vertices):
++        raise ValueError("网格存在未使用的顶点")
++    faces = boundary_faces(tets)
++    edges = np.sort(faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
++    if np.any(np.unique(edges, axis=0, return_counts=True)[1] != 2):
++        raise ValueError("体网格表面不是闭合二维流形")
++    return {
++        "vertices": len(vertices), "tets": len(tets), "boundary_faces": len(faces),
++        "min_volume": float(volumes.min()), "volume": float(volumes.sum()),
++        "quality_min": float(quality.min()), "quality_p01": float(np.quantile(quality, 0.01)),
++        "quality_median": float(np.median(quality)),
++    }
++
++
++def make_ball():
++    # 五层同心二十面体球壳，共 2131 个顶点，外表面保留 642 个精确球面顶点。
++    parts = [np.zeros((1, 3))]
++    for i, (subdivisions, radius) in enumerate(((1, .18), (2, .4), (3, .64), (3, .82), (3, 1.0))):
++        points = trimesh.creation.icosphere(subdivisions=subdivisions).vertices
++        rotation = Rotation.from_rotvec(np.array([.23, .13, .31]) * i).as_matrix()
++        parts.append(points @ rotation.T * radius)
++    vertices = np.concatenate(parts)
++    interior = len(vertices) - len(parts[-1])
++    best = None
++    # 体积加权松弛只移动内部点，重新 Delaunay 化并选择最差单元质量最高的一次。
++    for _ in range(9):
++        tets = positive_tets(vertices, Delaunay(vertices).simplices)
++        volumes, quality = tet_geometry(vertices, tets)
++        if best is None or quality.min() > best[0]:
++            best = (float(quality.min()), vertices.copy(), tets.copy())
++        centroids = vertices[tets].mean(1)
++        accumulated = np.zeros_like(vertices)
++        weights = np.zeros(len(vertices))
++        for corner in range(4):
++            np.add.at(accumulated, tets[:, corner], centroids * volumes[:, None])
++            np.add.at(weights, tets[:, corner], volumes)
++        vertices[:interior] = .5 * (vertices + accumulated / weights[:, None])[:interior]
++    _, vertices, tets = best
++    report = validate_tets(vertices, tets)
++    if report["quality_min"] < .1:
++        raise ValueError("球网格质量不足，拒绝写入")
++    return vertices, tets
++
++
++def make_teapot():
++    # 本地替代资产：实体壶身、壶盖、弯曲壶嘴和有孔把手；并非原作者的私有壶模型。
++    spacing = .006
++    axes = [np.arange(-.108, .126 + spacing / 2, spacing),
++            np.arange(-.066, .084 + spacing / 2, spacing),
++            np.arange(-.054, .054 + spacing / 2, spacing)]
++    centers = np.stack(np.meshgrid(*(a[:-1] + spacing / 2 for a in axes), indexing="ij"), -1)
++    x, y, z = np.moveaxis(centers, -1, 0)
++    inside = (x / .058) ** 2 + ((y + .012) / .046) ** 2 + (z / .047) ** 2 <= 1
++    inside |= (x / .052) ** 2 + ((y - .032) / .009) ** 2 + (z / .043) ** 2 <= 1
++    inside |= x * x + (y - .049) ** 2 + z * z <= .011 ** 2
++    for t in np.linspace(0, 1, 40):
++        inside |= ((x - (.04 + .065 * t)) ** 2 + (y - .058 * t ** 1.5) ** 2 + z * z
++                   <= (.017 * (1 - .45 * t)) ** 2)
++    for angle in np.linspace(0, 2 * np.pi, 100, endpoint=False):
++        inside |= ((x - (-.052 + .036 * np.cos(angle))) ** 2
++                   + (y - .037 * np.sin(angle)) ** 2 + z * z <= .009 ** 2)
++    # 消除数字体素在一条边上对角接触造成的非流形结构。
++    for _ in range(12):
++        changed = False
++        for axis in range(3):
++            view = np.moveaxis(inside, axis, 0)
++            a, b, c, d = view[:, :-1, :-1], view[:, 1:, :-1], view[:, :-1, 1:], view[:, 1:, 1:]
++            diagonal = (a & d & ~b & ~c) | (b & c & ~a & ~d)
++            if diagonal.any():
++                changed = True
++                for part in (a, b, c, d):
++                    part |= diagonal
++        if not changed:
++            break
++    regions, count = label(inside)
++    if count != 1:
++        raise ValueError(f"壶网格不是单一连通体：{count}")
++    cells = np.argwhere(regions > 0)
++    dimensions = tuple(len(a) for a in axes)
++    ids = np.arange(np.prod(dimensions)).reshape(dimensions)
++    all_vertices = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
++    groups = []
++    # 与官方梁示例相同的 Kuhn 六分法，相邻体素的面划分严格一致。
++    for order in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
++        corner = cells.copy()
++        corners = [corner]
++        for axis in order:
++            corner = corner.copy()
++            corner[:, axis] += 1
++            corners.append(corner)
++        groups.append(np.stack([ids[tuple(c.T)] for c in corners], 1))
++    used, inverse = np.unique(np.concatenate(groups), return_inverse=True)
++    vertices = all_vertices[used]
++    tets = positive_tets(vertices, inverse.reshape(-1, 4))
++    faces = boundary_faces(tets)
++    edges = np.unique(np.sort(faces[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1), axis=0)
++    boundary = np.unique(faces)
++    # 小步表面松弛消除体素台阶；每一步都验证体积，禁止引入倒置单元。
++    for _ in range(8):
++        total = np.zeros_like(vertices)
++        degree = np.zeros(len(vertices))
++        for a, b in ((edges[:, 0], edges[:, 1]), (edges[:, 1], edges[:, 0])):
++            np.add.at(total, a, vertices[b])
++            np.add.at(degree, a, 1)
++        candidate = vertices.copy()
++        candidate[boundary] += .18 * (total[boundary] / degree[boundary, None] - vertices[boundary])
++        if tet_geometry(candidate, tets)[0].min() <= 0:
++            break
++        vertices = candidate
++    validate_tets(vertices, tets)
++    return vertices, tets
++
++
++def make_twist(path):
++    # 55×75 个规则网格单元，每个单元两片三角形；Y 为竖直方向，X 为布面法线。
++    # 官方 twist 相机沿 X 轴看向原点，并按 Y 的正负旋转上下两条边。
++    z, y = np.meshgrid(np.linspace(-.3, .3, 56), np.linspace(-.45, .45, 76), indexing="ij")
++    rest = np.stack((np.zeros_like(y), y, z), -1).reshape(-1, 3)
++    a = np.arange(len(rest)).reshape(56, 76)[:-1, :-1].ravel()
++    b = a + 76
++    faces = np.stack((np.stack((a, b, b + 1), 1), np.stack((a, b + 1, a + 1), 1)), 1).reshape(-1, 3)
++    path.mkdir(parents=True, exist_ok=True)
++    np.savez_compressed(path / "garment.npz", rest=rest, cloth_positions=rest,
++                        cloth_velocities=np.zeros_like(rest), triangles=faces,
++                        component_id=np.zeros(len(rest), dtype=np.int64))
++    # 无碰撞体场景仍须提供 Scene.from_dir 规定的空数组及时间轴。
++    np.savez_compressed(path / "body.npz", vertices=np.empty((1, 0, 3), dtype=np.float32),
++                        body_triangles=np.empty((0, 3), dtype=np.int64), timestamps=np.array([0.0]))
++
++
++def validate_twist(path):
++    with np.load(path / "garment.npz") as mesh, np.load(path / "body.npz") as body:
++        rest, faces = mesh["rest"], mesh["triangles"]
++        for key in ("cloth_positions", "cloth_velocities", "component_id"):
++            if len(mesh[key]) != len(rest) or not np.isfinite(mesh[key]).all():
++                raise ValueError(f"布料字段无效：{key}")
++        area = np.linalg.norm(np.cross(rest[faces[:, 1]] - rest[faces[:, 0]],
++                                       rest[faces[:, 2]] - rest[faces[:, 0]]), axis=1) / 2
++        if not np.isfinite(rest).all() or area.min() <= 0 or body["vertices"].shape != (1, 0, 3):
++            raise ValueError("布料或空碰撞体格式错误")
++        if body["body_triangles"].shape != (0, 3) or len(body["timestamps"]) != 1:
++            raise ValueError("空碰撞体索引或时间轴错误")
++        return {"vertices": len(rest), "faces": len(faces), "size_m": np.ptp(rest, axis=0).tolist()}
++
++
++def prepare(force=False):
++    paths = asset_paths()
++    reports = {}
++    for case, factory, key in (("squishy-ball", make_ball, "vertices"), ("teapot-flat", make_teapot, "rest")):
++        path = paths[case]
++        if force or not path.is_file():
++            vertices, tets = factory()
++            path.parent.mkdir(parents=True, exist_ok=True)
++            np.savez_compressed(path, **{key: vertices, "tets": tets},
++                                asset_source="locally generated procedural replacement")
++        with np.load(path) as mesh:
++            reports[case] = {"path": str(path), **validate_tets(mesh[key], mesh["tets"])}
++    twist = paths["twist"]
++    if force or not all((twist / name).is_file() for name in ("garment.npz", "body.npz")):
++        make_twist(twist)
++    reports["twist"] = {"path": str(twist), **validate_twist(twist)}
++    print(json.dumps(reports, indent=2, ensure_ascii=False))
++    return reports
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--force", action="store_true", help="重新生成本地替代资产")
++    args = parser.parse_args()
++    prepare(args.force)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/run_github_demos.py b/run_github_demos.py
+new file mode 100644
+index 0000000..51cd607
+--- /dev/null
++++ b/run_github_demos.py
+@@ -0,0 +1,296 @@
++"""运行官方 NeDO 推理和离屏渲染，将真实录像及诊断汇总到本地项目主页。"""
++
++import argparse
++from datetime import datetime, timezone
++import hashlib
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++import uuid
++
++import numpy as np
++import yaml
++
++
++ROOT = Path(__file__).resolve().parent
++OUTPUTS = ROOT / "outputs"
++WEB_OUTPUTS = ROOT.parent / "nedo" / "github_outputs"
++WEIGHTS = ROOT / "checkpoints" / "2026-12-05.pt"
++CASES = {
++    "two-layers": "Two-Layer Outfit",
++    "franka": "Franka Shirt Folding",
++    "basketball": "Basketball",
++    "breakdancing": "Breakdancing",
++    "jump": "Jumping Dress",
++    "ballet": "Ballet",
++    "rumba": "Rumba · Stitched Dress",
++    "kick": "High Kick · Stitched Dress",
++    "sphere": "Cloth Sphere",
++    "squishy-ball": "Squishy Ball",
++    "twist": "Twisting Cloth",
++    "teapot-flat": "Flat Teapot Recovery",
++    "teapot-random": "Random Teapot Recovery",
++    "beam-stiffness-ratio": "Stiffness Ratio · 100:1",
++    "beam-mass-ratio": "Mass Ratio · 100:1",
++}
++DEFAULT_CASES = tuple(CASES)
++DATA_ROOT = ROOT.parent / "nedo-examples"
++
++
++def read_json(path, default=None):
++    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else default
++
++
++def write_json(path, value):
++    # 原子替换，避免网页读取到只写了一半的 JSON。
++    temporary = path.with_suffix(".tmp")
++    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
++    temporary.replace(path)
++
++
++def complete(folder):
++    result = read_json(folder / "result.json", {})
++    return (folder / "rollout.npz").is_file() and result.get("status") == "complete"
++
++
++def sha256(path):
++    with path.open("rb") as handle:
++        return hashlib.file_digest(handle, "sha256").hexdigest()
++
++
++def describe_inputs(case):
++    """记录实际输入；更换网格、配置、权重或源码后不可复用旧结果。"""
++    config = ROOT / "examples/configs" / f"{case}.yaml"
++    plan = yaml.safe_load(config.read_text(encoding="utf-8"))
++    files = {str(config.relative_to(ROOT)): sha256(config),
++             "config.yaml": sha256((config.parent / plan["base_config"]).resolve()),
++             str(WEIGHTS.relative_to(ROOT)): sha256(WEIGHTS)}
++    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
++    diff = subprocess.check_output(["git", "diff", "HEAD", "--", "nedo", "examples", "infer.py", "render.py"], cwd=ROOT)
++    asset_kind = "official-procedural"
++    mesh_counts = {}
++    if plan.get("sequence"):
++        source = (config.parent / plan["sequence"]).resolve()
++        assets = [source] if source.suffix == ".npz" else [source / "garment.npz", source / "body.npz"]
++        manifest = read_json(DATA_ROOT / "official-data.json", {})
++        official = True
++        for asset in assets:
++            digest = sha256(asset)
++            relative = str(asset.relative_to(DATA_ROOT))
++            files[f"nedo-examples/{relative}"] = digest
++            official &= manifest.get("files", {}).get(relative) == digest
++        asset_kind = "official-dataset" if official else "local-unverified"
++        mesh_file = source if source.suffix == ".npz" else source / "garment.npz"
++        with np.load(mesh_file) as mesh:
++            mesh_counts["vertices"] = len(mesh["vertices"] if "vertices" in mesh else mesh["rest"])
++            if "tets" in mesh:
++                mesh_counts["tets"] = len(mesh["tets"])
++    elif plan.get("scene", {}).get("type") == "layered_beam":
++        cells = np.array(plan["scene"]["cells"])
++        mesh_counts = {"vertices": int(np.prod(cells + 1)), "tets": int(6 * np.prod(cells))}
++    inputs = {"files": files, "revision": revision, "source_diff_sha256": hashlib.sha256(diff).hexdigest()}
++    return {**inputs, "fingerprint": hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest(),
++            "asset_kind": asset_kind, "mesh_counts": mesh_counts}
++
++
++def execute(arguments, log, env=None):
++    log.parent.mkdir(parents=True, exist_ok=True)
++    with log.open("w", encoding="utf-8") as handle:
++        process = subprocess.run([sys.executable, *map(str, arguments)], cwd=ROOT,
++                                 env=env, stdout=handle, stderr=subprocess.STDOUT)
++    if process.returncode:
++        raise RuntimeError(f"子进程退出码 {process.returncode}；日志：{log}")
++
++
++def hardware():
++    import torch
++    if torch.cuda.is_available():
++        return {"name": torch.cuda.get_device_name(), "source": "torch.cuda at inference time",
++                "torch": torch.__version__, "cuda": torch.version.cuda}
++    return {"name": "Unavailable", "source": "torch.cuda at inference time"}
++
++
++def run_case(case, skip_existing):
++    folder = OUTPUTS / case
++    inputs = describe_inputs(case)
++    previous = read_json(folder / "run_metadata.json", {})
++    reuse = skip_existing and complete(folder) and previous.get("fingerprint") == inputs["fingerprint"]
++    video = WEB_OUTPUTS / f"{case}.mp4"
++    if not reuse:
++        if not WEIGHTS.is_file():
++            raise FileNotFoundError(WEIGHTS)
++        # infer.py 要求输出目录不存在；保留旧数据，方便检查与恢复。
++        if folder.exists() or video.exists():
++            archive = OUTPUTS / "archive"
++            archive.mkdir(parents=True, exist_ok=True)
++            destination = archive / f"{case}-{uuid.uuid4().hex[:10]}"
++            if folder.exists():
++                folder.rename(destination)
++            else:
++                destination.mkdir()
++            if video.exists():
++                video.replace(destination / "published-rollout.mp4")
++        publish_results([case], {})
++        device = hardware()
++        print(f"[{case}] official infer.py", flush=True)
++        try:
++            execute([ROOT / "infer.py", "--config", ROOT / "examples/configs" / f"{case}.yaml",
++                     "--weights", WEIGHTS, "--output", folder], OUTPUTS / "logs" / f"{case}-infer.log")
++        finally:
++            if folder.is_dir():
++                write_json(folder / "hardware.json", device)
++                write_json(folder / "run_metadata.json", {**inputs, "started_at": datetime.now(timezone.utc).isoformat()})
++    else:
++        print(f"[{case}] reusing complete official rollout", flush=True)
++
++    video_meta = read_json(folder / "video_metadata.json", {})
++    if (reuse and video.is_file() and video_meta.get("fingerprint") == inputs["fingerprint"]
++            and video_meta.get("sha256") == sha256(video)):
++        print(f"[{case}] reusing MP4", flush=True)
++        return
++    print(f"[{case}] official render.py → {video}", flush=True)
++    temporary = WEB_OUTPUTS / f".{case}.rendering.mp4"
++    env = {**os.environ, "PYVISTA_OFF_SCREEN": "true"}
++    try:
++        execute([ROOT / "render.py", folder, "--output", temporary],
++                OUTPUTS / "logs" / f"{case}-render.log", env)
++        if not temporary.is_file() or not temporary.stat().st_size:
++            raise RuntimeError("官方渲染器未生成有效文件")
++        temporary.replace(video)
++        write_json(folder / "video_metadata.json", {"sha256": sha256(video), "fingerprint": inputs["fingerprint"]})
++    finally:
++        temporary.unlink(missing_ok=True)
++
++
++def element_counts(folder, data):
++    recorded = read_json(folder / "run_metadata.json", {}).get("mesh_counts", {})
++    if "tets" in recorded:
++        return recorded["tets"], "input mesh recorded at inference time"
++    # rollout 不包含体单元；从保存的 plan 和对应静止资产读取，不依赖求解器内部实现。
++    plan = yaml.safe_load((folder / "plan.yaml").read_text(encoding="utf-8"))
++    scene = plan.get("scene", {})
++    if scene.get("type") == "layered_beam":
++        return int(6 * np.prod(scene["cells"])), "procedural grid in saved plan.yaml"
++    if scene.get("type") in ("squishy_ball", "teapot"):
++        path = (ROOT / "examples/configs" / plan["sequence"]).resolve()
++        if path.is_file():
++            with np.load(path) as mesh:
++                key = "vertices" if "vertices" in mesh else "rest"
++                # 当前资产可能被用户换过；仅在初始帧与静止网格相符时采用体单元数量。
++                rest = mesh[key].astype(np.float64)
++                initial = data["positions"][0]
++                if scene["type"] == "teapot" and scene["initialization"] == "flat":
++                    rest[:, 1] = 0
++                elif scene["type"] == "squishy_ball":
++                    from scipy.spatial.transform import Rotation
++                    rest -= (rest.min(0) + rest.max(0)) / 2
++                    rest *= scene["diameter"] / np.ptp(rest, axis=0).max()
++                    for axis, degrees in enumerate(scene.get("tilt_degrees", [0, 0, 0])):
++                        rest = rest @ Rotation.from_rotvec(np.eye(3)[axis] * np.deg2rad(degrees)).as_matrix().T
++                    rest[:, 1] += scene["drop_height"] - rest[:, 1].min()
++                if rest.shape == initial.shape and np.allclose(rest, initial, atol=1e-6, rtol=1e-5):
++                    return len(mesh["tets"]), str(path)
++        return None, "original tetrahedron count unavailable"
++    return 0, "cloth surface in rollout.npz"
++
++
++def collect_case(case):
++    folder = OUTPUTS / case
++    result = read_json(folder / "result.json", {})
++    video = WEB_OUTPUTS / f"{case}.mp4"
++    record = {"id": case, "label": CASES[case], "status": result.get("status", "pending"),
++              "video": f"./github_outputs/{case}.mp4" if video.is_file() and video.stat().st_size else None}
++    record["video_sha256"] = read_json(folder / "video_metadata.json", {}).get("sha256")
++    if not result or not (folder / "rollout.npz").is_file():
++        return record
++    rows = []
++    metrics = folder / "metrics.jsonl"
++    if metrics.is_file():
++        for line in metrics.read_text(encoding="utf-8").splitlines():
++            if line.strip():
++                rows.append(json.loads(line))
++    final = rows[-1] if rows else {}
++    energies = final.get("energy") or {}
++    seconds = result.get("seconds")
++    with np.load(folder / "rollout.npz") as data:
++        tets, count_source = element_counts(folder, data)
++        faces = len(data["faces"])
++        metadata = read_json(folder / "run_metadata.json", {})
++        rendered_vertices = int(data["positions"].shape[1])
++        record.update(vertices=metadata.get("mesh_counts", {}).get("vertices", rendered_vertices),
++                      rendered_vertices=rendered_vertices, faces=faces, tets=tets,
++                      elements=None if tets is None else (tets or faces),
++                      element_type="tets" if tets is None or tets else "triangles",
++                      element_count_source=count_source, saved_frames=len(data["positions"]),
++                      simulation_seconds=float(data["times"][-1]), playback_fps=1 / float(data["dt"]))
++    record.update(asset_kind=metadata.get("asset_kind", "legacy-unverified"),
++                  input_fingerprint=metadata.get("fingerprint"), revision=metadata.get("revision"))
++    record.update(
++        steps=result["steps"], total_steps=result["total_steps"], seconds=seconds,
++        effective_fps=result["steps"] / seconds if seconds and seconds > 0 else None,
++        hardware=read_json(folder / "hardware.json", {
++            "name": "NVIDIA GeForce RTX 4090", "source": "user-reported hardware for existing rollout"}),
++        bad_edge_fraction=final.get("bad_edge_fraction"), body_max_depth_mm=final.get("body_max_depth_mm"),
++        final_energy=sum(energies.values()) if energies else None, final_energies=energies,
++        final_metrics=final, official_result=result,
++        peak_bad_edge_fraction=max((r["bad_edge_fraction"] for r in rows if "bad_edge_fraction" in r), default=None),
++        peak_body_max_depth_mm=max((r["body_max_depth_mm"] for r in rows if "body_max_depth_mm" in r), default=None),
++    )
++    return record
++
++
++def publish_results(selected, errors):
++    cases = list(DEFAULT_CASES)
++    records = []
++    for case in cases:
++        try:
++            record = collect_case(case)
++        except (OSError, ValueError, KeyError) as error:
++            record = {"id": case, "label": CASES[case], "status": "failed", "video": None,
++                      "error": str(error)}
++            errors[case] = str(error)
++        if case in errors:
++            record["error"] = errors[case]
++            record["status"] = "failed"
++            record["video"] = None
++        records.append(record)
++    revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, capture_output=True)
++    write_json(WEB_OUTPUTS / "github_results.json", {
++        "schema_version": 1, "generated_at": datetime.now(timezone.utc).isoformat(),
++        "repository": "https://github.com/zhojyu/nedo", "revision": revision.stdout.strip() or None,
++        "weights": "checkpoints/2026-12-05.pt",
++        "metrics_note": "seconds = official result.json rollout wall time; effective_fps = steps / seconds; "
++                        "final_energy = sum of official final energy terms; absent diagnostics are null, not zero. "
++                        "Mesh counts exclude collider geometry. Existing GPU identity is user-reported unless recorded at inference.",
++        "asset_note": "Each scene reports its own input provenance. Official dataset assets are verified against the downloaded archive; sphere and beams use the official procedural builders.",
++        "cases": records,
++    })
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--cases", nargs="+", choices=CASES, help="指定场景；默认全部十五个官方场景")
++    parser.add_argument("--skip-existing", action="store_true", help="复用已完成的推理结果及已有 MP4")
++    parser.add_argument("--publish-only", action="store_true", help="只刷新网页结果，不运行推理或渲染")
++    args = parser.parse_args()
++    selected = args.cases or list(DEFAULT_CASES)
++    WEB_OUTPUTS.mkdir(parents=True, exist_ok=True)
++    errors = {}
++    if args.publish_only:
++        publish_results(selected, errors)
++        return 0
++    for case in dict.fromkeys(selected):
++        try:
++            run_case(case, args.skip_existing)
++        except (OSError, ValueError, RuntimeError) as error:
++            errors[case] = str(error)
++            print(f"[{case}] {error}", file=sys.stderr, flush=True)
++        publish_results(selected, errors)
++    print(f"Saved {WEB_OUTPUTS / 'github_results.json'}", flush=True)
++    return 1 if errors else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/test_run_github_demos.py b/tests/test_run_github_demos.py
+new file mode 100644
+index 0000000..da42ff1
+--- /dev/null
++++ b/tests/test_run_github_demos.py
+@@ -0,0 +1,94 @@
++"""Regression checks for asset provenance and cached rollout/video consistency."""
++import json
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++from unittest.mock import patch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++import run_github_demos as demos
++
++
++class RolloutCacheTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.temp.cleanup)
++        self.root = Path(self.temp.name)
++        self.outputs = self.root / "outputs"
++        self.web = self.root / "web"
++        self.web.mkdir()
++        self.folder = self.outputs / "sphere"
++        self.folder.mkdir(parents=True)
++        self.weights = self.root / "weights.pt"
++        self.weights.write_bytes(b"weights")
++        for name, value in {"ROOT": self.root, "OUTPUTS": self.outputs,
++                            "WEB_OUTPUTS": self.web, "WEIGHTS": self.weights}.items():
++            p = patch.object(demos, name, value)
++            p.start()
++            self.addCleanup(p.stop)
++        demos.write_json(self.folder / "result.json", {"status": "complete"})
++        (self.folder / "rollout.npz").write_bytes(b"old trajectory")
++        demos.write_json(self.folder / "run_metadata.json", {"fingerprint": "old"})
++        self.video = self.web / "sphere.mp4"
++        self.video.write_bytes(b"old video")
++        demos.write_json(self.folder / "video_metadata.json", {"sha256": demos.sha256(self.video), "fingerprint": "old"})
++
++    def fake_execute(self, arguments, log, env=None):
++        if arguments[0].name == "infer.py":
++            self.folder.mkdir()
++            demos.write_json(self.folder / "result.json", {"status": "complete"})
++            (self.folder / "rollout.npz").write_bytes(b"new trajectory")
++        else:
++            Path(arguments[-1]).write_bytes(b"new video")
++
++    def run_case(self, fingerprint):
++        with patch.object(demos, "describe_inputs", return_value={"fingerprint": fingerprint}), \
++             patch.object(demos, "hardware", return_value={"name": "test"}), \
++             patch.object(demos, "publish_results"), \
++             patch.object(demos, "execute", side_effect=self.fake_execute) as execute:
++            demos.run_case("sphere", skip_existing=True)
++            return [call.args[0][0].name for call in execute.call_args_list]
++
++    def test_changed_inputs_recompute_and_archive_old_video_with_old_rollout(self):
++        self.assertEqual(self.run_case("new"), ["infer.py", "render.py"])
++        archive = next((self.outputs / "archive").iterdir())
++        self.assertEqual((archive / "rollout.npz").read_bytes(), b"old trajectory")
++        self.assertEqual((archive / "published-rollout.mp4").read_bytes(), b"old video")
++        self.assertEqual(self.video.read_bytes(), b"new video")
++        self.assertEqual(demos.read_json(self.folder / "run_metadata.json")["fingerprint"], "new")
++
++    def test_identical_inputs_and_verified_video_do_no_work(self):
++        self.assertEqual(self.run_case("old"), [])
++
++    def test_changed_video_is_rendered_again_without_repeating_inference(self):
++        self.video.write_bytes(b"mismatched video")
++        self.assertEqual(self.run_case("old"), ["render.py"])
++        self.assertEqual(self.video.read_bytes(), b"new video")
++
++    def test_video_from_different_inputs_is_not_reused_even_if_bytes_match(self):
++        demos.write_json(self.folder / "video_metadata.json",
++                         {"sha256": demos.sha256(self.video), "fingerprint": "unrelated"})
++        self.assertEqual(self.run_case("old"), ["render.py"])
++
++    def test_failed_render_does_not_leave_previous_video_published(self):
++        def fail_render(arguments, log, env=None):
++            if arguments[0].name == "render.py":
++                raise RuntimeError("render failed")
++            self.fake_execute(arguments, log, env)
++        with patch.object(demos, "describe_inputs", return_value={"fingerprint": "new"}), \
++             patch.object(demos, "hardware", return_value={"name": "test"}), \
++             patch.object(demos, "publish_results"), \
++             patch.object(demos, "execute", side_effect=fail_render):
++            with self.assertRaises(RuntimeError):
++                demos.run_case("sphere", True)
++        self.assertFalse(self.video.exists())
++        self.assertTrue(next((self.outputs / "archive").iterdir()).joinpath("published-rollout.mp4").exists())
++
++    def test_tet_count_comes_from_recorded_input_even_if_current_assets_change(self):
++        demos.write_json(self.folder / "run_metadata.json", {"mesh_counts": {"tets": 123}})
++        self.assertEqual(demos.element_counts(self.folder, None)[0], 123)
++
++
++if __name__ == "__main__":
++    unittest.main()

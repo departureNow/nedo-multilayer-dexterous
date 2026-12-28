@@ -1,6 +1,27 @@
-# NeDO 深度改进版自包含复现包（Stage 25–30 Champion Bundle）
+# NeDO 多层布料与灵巧操作复现包（Stage 25–32）
 
-本复现包完整打包了我们在原版 **Neural Deformable Optimizer (NeDO)**（Zhou et al., 2026）基础上实现的全部底层引擎改造、算法升级、最小自包含资产、电影级 Isaac Sim RTX + DLSS 渲染管线与一键复现脚本，**零本机硬编码路径**，可在任意配备 NVIDIA CUDA GPU（推荐 RTX 3090 / 4090 / A100 / Blackwell）的 Linux 机器上复现全部核心指标。
+本仓库包含修改后的 NeDO 核心、XHand 操作基准、定量结果，以及独立的 Contact-OGC-NeDO 骨干对比实验。高速人体基准另需官方 `nedo-examples` 的 kick 和 basketball 场景，按配置放在仓库根目录的 `nedo-examples/` 下。
+
+> **已知问题与当前局限**　大质量比紧夹薄布仍会出现穿膜和锁定。Contact-OGC-NeDO 的纯自监督冷启动未通过沉降测试；蒸馏暖启动后仍有长程漂移。Stage 32 服装回归允许有限深度的视觉穿透；多物体回归中，重金属罐通过抓举门限时仍有 7.71 mm 视觉穿透。各项失败数据、通过门限与适用范围见[已知问题与当前局限](docs/KNOWN_ISSUES_AND_LIMITATIONS.md)。
+
+## Stage 29B–32 实测结果
+
+- **全量回归 6/6 PASS。** 核心单测、六品类十件衣物、2–12 层布料、五种单手物体、尖锥与锐边、高速人体与揉团均通过各自门限。可在已激活环境中运行 `python nedo-rigid-elastic/run_all_feature_regression.py`。该脚本会更新本地同名结果文件。[归档报告](nedo-rigid-elastic/outputs/full_regression_report.json)
+- **XHand 真实牛顿力控。** TNLC_042 实验使用 4.0 N 控制上限，左右手对向夹力中位数均为 **3.58 N**，最大峰值 3.85 N，释放尾力 0 N。Stage 32 十件衣物回归使用 20 N 上限，其中八件视觉穿透为零。[单件力控](nedo-rigid-elastic/outputs/xhand_true_force_multi_obj/tnlc042_trueforce_4n_summary.json) · [十件回归](nedo-rigid-elastic/outputs/multi_garment_true_force/benchmark_results.json)
+- **Aniso-PolyDAT v3b。** 24 分箱与精确 3D Goldfarb–Idnani 有效集投影改善切向滑移；共形焊接覆盖 Kick 的 791 条拼缝，跨组件人体松弛与相对惯性 CFL 子步改善高速推进。20,000 顶点时，RTX 4090 实测 Solver CUDA Graph 为 64.5 FPS，完整 JointBody 为 7.3 FPS。[规模基准](nedo-rigid-elastic/outputs/polydat_ablation/same_scale_fps.json) · [演进记录](docs/evolution_notes.md)
+
+## Contact-OGC-NeDO · 4× NVIDIA H20 骨干对比
+
+刚体在上，刚体与布质量比 100:1，N=314。四种骨干并行训练，各 1,200 步。单步采用参考状态输入，3.0 s 列为 180 步纯自回归刚体高度对 L-BFGS 的轨迹 RMSE。穿透依次为布–刚、布–软、软顶布；翻转按步累计。延迟为 batch=1、步内两次迭代的完整一步。
+
+| 骨干 | 单步刚体高度 RMSE (mm) | 3.0 s 高度 RMSE (mm) | 最大穿透 (mm) | 翻转 | H20 延迟 N=314 / 4,000 (ms) |
+|---|---:|---:|---|---:|---:|
+| Pure-MLP | 0.192 | **4.43** | 0 / 0 / 0 | 0 | 56.46 / 61.77 |
+| MPNN-MLP | 0.117 | 25.17 | 0 / 0 / 0 | 0 | 63.50 / 66.45 |
+| Graph-Transformer | **0.080** | 9.73 | 0 / 0 / 0 | 0 | 64.00 / 66.41 |
+| Global-Transformer | 0.198 | 80.87 | 0 / 29.53 / 15.33 | 383 | 62.63 / 84.26 |
+
+在已安装 PyTorch CUDA 和 Matplotlib 的环境中，可从仓库根目录运行 `python contact-ogc-nedo/bench_mlp_vs_transformer.py --out_dir runs/contact-ogc`。默认顺序评估四种模型，大网格仅测延迟。[原始 JSON](contact-ogc-nedo/outputs/mlp_vs_transformer_results.json) · [对比图](docs/figures/mlp_vs_transformer_charts.png) · [Stage XIV 方案](docs/contact_ogc_nedo_proposal.html)
 
 > 完整数学推导、原版论文对比与交互式公式验算请直接用浏览器打开：[docs/nedo_improvements_whitepaper.html](./docs/nedo_improvements_whitepaper.html)。
 
@@ -24,8 +45,8 @@ nedo-repro-bundle/
 ├── requirements.txt / environment.yml     # 锁定依赖配置
 ├── docs/
 │   ├── nedo_improvements_whitepaper.html  # 交互式公式推导与对比白皮书网页
-│   ├── evolution_notes.md                 # Stage 1–30 全量实验演化日志
-│   └── figures/                           # Stage 26–30 定量诊断与 Isaac Sim RTX+DLSS 核验图
+│   ├── evolution_notes.md                 # Stage 1–32 与 Contact-OGC-NeDO XIV–XV 演化日志
+│   └── figures/                           # Stage 26–32 与骨干对比诊断与 Isaac Sim RTX+DLSS 核验图
 ├── patches/
 │   └── nedo_github_modifications.patch    # 相对官方 nedo-github (df8f894) 的完整 diff 补丁
 ├── scripts/

@@ -1,5 +1,8 @@
 from dataclasses import dataclass, replace
 
+import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import shortest_path
 import torch
 
 from ..state import ContactPairs, ContactSnapshot
@@ -24,6 +27,7 @@ class JointBodyConfig:
     body_relax_passes: int = 48
     max_local_body_step: float = 0.0
     max_substeps: int = 4
+    dat_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -79,8 +83,58 @@ class BodyDAT:
             self.comoving_anchor_indices = self.body_surface.nonzero().flatten()
 
         body_edges, _, _ = mesh_topology(body_faces)
+        # Bridge attached human sub-components (e.g. hair, eyeballs, fingers) to the main body
+        # and compute exact body graph diameter so _relax_body_lag_edges covers every hop without tearing.
+        bridge_edges = []
+        if len(comp_vert_sets) > 1 and len(self.comoving_anchor_indices) > 0:
+            main_ids = self.comoving_anchor_indices
+            main_pts = body[main_ids]
+            for vs in comp_vert_sets:
+                if len(vs) == len(main_ids) and torch.equal(vs, main_ids):
+                    continue
+                pts_c = body[vs]
+                ext_c = float((pts_c.max(dim=0).values - pts_c.min(dim=0).values).max().item())
+                if ext_c > 1.2:
+                    continue  # Exclude large static environment colliders (e.g. floor)
+                # Sample up to 8 evenly-spaced vertices of the sub-component and bridge close ones (<5 cm).
+                step = max(len(vs) // 8, 1)
+                sample = vs[::step][:8]
+                dmat = torch.cdist(body[sample], main_pts)
+                min_d, min_j = dmat.min(dim=1)
+                if float(min_d.min().item()) < 0.05:
+                    for k_s in range(len(sample)):
+                        d_ks = float(min_d[k_s].item())
+                        if 0.002 <= d_ks < 0.08:
+                            u = int(sample[k_s].item())
+                            v = int(main_ids[min_j[k_s]].item())
+                            bridge_edges.append((u, v) if u < v else (v, u))
+        if bridge_edges:
+            be_extra = torch.tensor(bridge_edges, dtype=body_edges.dtype, device=body_edges.device)
+            relax_edges = torch.cat((body_edges, be_extra), dim=0)
+        else:
+            relax_edges = body_edges
+
+        body_diam = 0
+        if len(relax_edges) > 0:
+            re_np = relax_edges.detach().cpu().numpy()
+            rows = np.concatenate((re_np[:, 0], re_np[:, 1]))
+            cols = np.concatenate((re_np[:, 1], re_np[:, 0]))
+            g = csr_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(len(body), len(body)))
+            start_v = int(self.comoving_anchor_indices[0].item()) if len(self.comoving_anchor_indices) else int(re_np[0, 0])
+            d1 = shortest_path(g, directed=False, indices=start_v, unweighted=True)
+            fin1 = np.isfinite(d1)
+            if fin1.any():
+                far1 = int(np.argmax(np.where(fin1, d1, -1.0)))
+                d2 = shortest_path(g, directed=False, indices=far1, unweighted=True)
+                fin2 = np.isfinite(d2)
+                if fin2.any():
+                    body_diam = int(np.max(d2[fin2]))
+        self.body_graph_diameter = body_diam
+        self._effective_relax_passes = max(int(config.body_relax_passes), int(1.5 * body_diam) + 12)
         self._body_edges_i32 = body_edges.to(torch.int32).contiguous()
-        self._body_edges_wp = from_torch(self._body_edges_i32)
+        self._relax_edges_i32 = relax_edges.to(torch.int32).contiguous()
+        self._relax_edges_wp = from_torch(self._relax_edges_i32)
+        self.last_refreshed = False
         self._safe_frac = torch.ones(len(body), dtype=torch.float32, device=body.device)
         self._ball_budget = torch.ones(len(body), dtype=torch.float32, device=body.device)
         self._body_lag = torch.zeros(len(body), dtype=torch.float32, device=body.device)
@@ -99,7 +153,13 @@ class BodyDAT:
 
         det_model = self._build_detector_mesh(cloth, body, body_faces, body_edges, solver_config.filter_rings)
         self.detector = Detector(det_model, self.solver_config)
-        self.dat = DAT(self.model, query_radius=solver_config.query_radius, gamma=solver_config.dat_gamma)
+        self.dat_mode = config.dat_mode if config.dat_mode is not None else solver_config.dat_mode
+        self.dat = DAT(
+            self.model,
+            query_radius=solver_config.query_radius,
+            gamma=solver_config.dat_gamma,
+            mode=self.dat_mode,
+        )
         self.faces_wp = from_torch(self.model.faces_i32)
         self.edges_wp = from_torch(self.model.edges_i32)
         self.pressure_launcher = KernelLauncher()
@@ -236,15 +296,18 @@ class BodyDAT:
                 current,
                 decoupled_sliding=self.config.decoupled_sliding,
                 tangent_keep=self.config.tangent_keep,
+                mode=self.dat_mode,
             )
             cur_after_cloth = res1.positions
             self.updates += 1
-            if int(res1.needs_refresh[0].item()):
+            ref1 = bool(int(res1.needs_refresh[0].item()))
+            if ref1:
                 self.detect(cur_after_cloth)
 
             # Stage 2: Non-tearing component-uniform body advancement against the already-cleared cloth.
             if body_proposal is body:
                 self.last_body_moved = False
+                self.last_refreshed = ref1
                 return cur_after_cloth[:self.nv], cur_after_cloth[self.nv:]
 
             if self.config.body_strain_limit <= 0.0:
@@ -266,21 +329,22 @@ class BodyDAT:
                     cur_after_cloth,
                     self.nv,
                     self._body_comp_id_wp,
-                    self._body_edges_wp,
-                    len(self._body_edges_i32),
+                    self._relax_edges_wp,
+                    len(self._relax_edges_i32),
                     self._comp_alpha,
                     self._comp_ball_alpha,
                     self._safe_frac,
                     self._ball_budget,
                     self._body_lag,
                     strain_limit=self.config.body_strain_limit,
-                    relax_passes=self.config.body_relax_passes,
+                    relax_passes=self._effective_relax_passes,
                 )
             positions = res2.positions
             refresh, moved = res2.needs_refresh.tolist()
             if refresh:
                 self.detect(positions)
             self.last_body_moved = bool(moved)
+            self.last_refreshed = bool(ref1 or refresh)
             return positions[:self.nv], positions[self.nv:]
 
         proposal = torch.cat((cloth_proposal, body_proposal), out=self._proposal_buf)
@@ -292,6 +356,7 @@ class BodyDAT:
             track_moved_from=track_from,
             decoupled_sliding=self.config.decoupled_sliding,
             tangent_keep=self.config.tangent_keep,
+            mode=self.dat_mode,
         )
         positions = result.positions
         self.updates += 1
@@ -304,4 +369,5 @@ class BodyDAT:
         if refresh:
             self.detect(positions)
         self.last_body_moved = bool(moved)
+        self.last_refreshed = bool(refresh)
         return positions[:self.nv], positions[self.nv:]
